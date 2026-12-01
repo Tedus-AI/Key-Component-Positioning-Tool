@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>關鍵元件定位</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=__APP_VERSION__">
+<script>window.APP_VERSION = '__APP_VERSION__';</script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <div class="brand-t"><b>關鍵元件定位</b><small>Key Component Positioning</small></div>
+    <span class="ver" id="ver" title="軟體版本">本機</span>
+  </div>
+  <nav class="steps" aria-label="操作步驟">
+    <button type="button" data-step="1"><i>1</i>元件來源</button>
+    <button type="button" data-step="2"><i>2</i>圖面</button>
+    <button type="button" data-step="3"><i>3</i>對位</button>
+    <button type="button" data-step="4"><i>4</i>定位元件</button>
+    <button type="button" data-step="5"><i>5</i>結果</button>
+  </nav>
+  <div class="proto" title="這一版只讀檔：不連資料庫、不寫回 5G RRU；結果可以下載">雛形 · 不寫回 5G RRU</div>
+</header>
+<div id="update-banner" class="update-banner" hidden>有新版本 <button type="button" onclick="location.reload()">重新整理</button></div>
+
+<div class="shell">
+  <aside class="side" id="side">
+
+    <!-- ① 元件來源 -->
+    <section class="panel" data-panel="1">
+      <h2>① 元件來源</h2>
+      <p class="hint">開 5G RRU 的專案檔（「💾 匯出專案」存的 .json）或資料庫備份（thermal_db.json），就能拿到元件清單、PCB 尺寸與目前的高度。沒有的話也可以自己輸入。</p>
+      <div class="btn-row">
+        <label class="btn primary file-btn">開啟專案檔／資料庫備份<input type="file" id="proj-file" accept=".json,application/json" hidden></label>
+      </div>
+      <div id="proj-pick" class="field" hidden>
+        <label for="proj-sel">資料庫裡的專案</label>
+        <select id="proj-sel"></select>
+      </div>
+      <div id="proj-info" class="card" hidden></div>
+
+      <h3>PCB 尺寸 <span class="req">必填</span></h3>
+      <div class="grid2">
+        <label for="pcb-L" title="L_pcb：I/O 端板邊到遠端板邊">長 L（I/O 端 → 遠端）</label>
+        <div class="unit-in"><input type="number" id="pcb-L" step="0.1" min="0" inputmode="decimal" placeholder="必填"><span>mm</span></div>
+        <label for="pcb-W" title="W_pcb：左緣到右緣">寬 W</label>
+        <div class="unit-in"><input type="number" id="pcb-W" step="0.1" min="0" inputmode="decimal" placeholder="必填"><span>mm</span></div>
+      </div>
+      <p class="hint" id="pcb-src"></p>
+
+      <h3>元件 <span class="cnt" id="row-cnt"></span></h3>
+      <div id="row-brief" class="brief"></div>
+      <details class="add-row" id="add-row">
+        <summary>＋ 自己新增元件</summary>
+        <div class="grid-add">
+          <input type="text" id="add-name" placeholder="名稱（例：Final PA）" aria-label="元件名稱">
+          <input type="number" id="add-qty" min="1" step="1" placeholder="數量" aria-label="數量">
+          <select id="add-cat" aria-label="分類"><option value="RF">RF</option><option value="Digital">Digital</option><option value="PWR">PWR</option></select>
+          <button type="button" class="btn" id="add-btn">新增</button>
+        </div>
+      </details>
+      <div class="next"><button type="button" class="btn primary" data-go="2">下一步：載入圖面 →</button></div>
+    </section>
+
+    <!-- ② 圖面 -->
+    <section class="panel" data-panel="2" hidden>
+      <h2>② 圖面 <span class="slot-name" data-slotname></span></h2>
+      <p class="hint">TOP、BOTTOM 兩張圖各自載入、各自對位（畫面上方的頁籤切換）。目前支援 <b>DXF</b>；PDF、DWG 在第二階段。檔案只在瀏覽器裡讀，不會上傳。</p>
+      <div class="btn-row">
+        <label class="btn primary file-btn">開啟 DXF<input type="file" id="dxf-file" accept=".dxf,.dwg,.pdf" hidden></label>
+      </div>
+      <div id="dxf-info" class="card" hidden></div>
+      <h3>圖層 <span class="cnt" id="layer-cnt"></span></h3>
+      <div class="btn-row tight">
+        <button type="button" class="btn sm" id="lay-all">全部顯示</button>
+        <button type="button" class="btn sm" id="lay-def">回到預設</button>
+      </div>
+      <ul class="layers" id="layers"></ul>
+      <p class="hint">焊盤、防焊這類線很多的圖層預設關掉。一個檔案裡有好幾個視圖時，按 <kbd>Z</kbd> 框選要用的那一個。</p>
+      <div class="next"><button type="button" class="btn primary" data-go="3">下一步：對位 →</button></div>
+    </section>
+
+    <!-- ③ 對位 -->
+    <section class="panel" data-panel="3" hidden>
+      <h2>③ 對位 <span class="slot-name" data-slotname></span></h2>
+      <h3>這張圖從哪一面看？ <span class="req">必選</span></h3>
+      <div class="choice" role="radiogroup" aria-label="從哪一面看">
+        <label class="opt"><input type="radio" name="side" value="filter"><span><b>濾波器側</b><small>元件面（PA、Driver 這一面）</small></span></label>
+        <label class="opt"><input type="radio" name="side" value="hsk"><span><b>散熱器側</b><small>鰭片那一面</small></span></label>
+      </div>
+      <p class="hint" id="side-hint"></p>
+
+      <h3>對位方式</h3>
+      <div class="seg" role="radiogroup" aria-label="對位方式">
+        <label><input type="radio" name="mode" value="A" checked><span>看得到整塊板子：點三個角</span></label>
+        <label><input type="radio" name="mode" value="B"><span>只看得到一條板邊</span></label>
+      </div>
+      <div class="field" id="edge-field" hidden>
+        <label for="edge-sel">那兩個角在哪一條板邊</label>
+        <select id="edge-sel"><option value="far">遠端板邊（離 I/O 最遠）</option><option value="io">I/O 端板邊</option></select>
+      </div>
+
+      <ol class="cal-steps" id="cal-steps"></ol>
+      <div class="btn-row tight"><button type="button" class="btn sm" id="cal-reset">重新點</button></div>
+      <div id="cal-res" class="card" hidden></div>
+      <div class="next"><button type="button" class="btn primary" data-go="4">下一步：定位元件 →</button></div>
+    </section>
+
+    <!-- ④ 定位元件 -->
+    <section class="panel" data-panel="4" hidden>
+      <h2>④ 定位元件 <span class="cnt" id="pick-cnt"></span></h2>
+      <p class="hint">選一列，在圖上<b>點元件中心</b>（游標移到外框上會吸附）或<b>拖一個框</b>圍住本體。點完自動跳下一顆；同一列多顆的編號一律由左到右。</p>
+      <div id="cand" class="card cand" hidden></div>
+      <div id="side-warn" class="card warn" hidden></div>
+      <div class="rows" id="rows"></div>
+    </section>
+
+    <!-- ⑤ 結果 -->
+    <section class="panel" data-panel="5" hidden>
+      <h2>⑤ 結果</h2>
+      <p class="hint">「元件相對高度」＝這一列裡<b>最高</b>那顆（溫度計算用、偏保守）；同一列高度差超過 2 mm 時另外列出每顆的位置（給 5G RRU 3D 用）。</p>
+      <div class="btn-row col">
+        <button type="button" class="btn" id="exp-copy">複製表格（可貼到 Excel）</button>
+        <button type="button" class="btn" id="exp-csv">下載 CSV</button>
+        <button type="button" class="btn" id="exp-json">下載 JSON（之後寫回 5G RRU 用的格式）</button>
+      </div>
+      <p class="hint">這一版不會寫回 5G RRU。寫回、讀共用資料庫、5G RRU 3D 的逐顆位置，在下一個階段。</p>
+    </section>
+  </aside>
+
+  <main class="stage" id="stage">
+    <div class="slot-tabs" role="tablist" aria-label="TOP／BOTTOM 圖">
+      <button type="button" role="tab" data-slot="TOP" aria-selected="true">TOP 圖<small data-fname="TOP">未載入</small></button>
+      <button type="button" role="tab" data-slot="BOTTOM" aria-selected="false">BOTTOM 圖<small data-fname="BOTTOM">未載入</small></button>
+    </div>
+    <div class="tools" role="toolbar" aria-label="檢視">
+      <button type="button" class="tb" id="t-fit" title="看全部（F）">看全部</button>
+      <button type="button" class="tb" id="t-pcb" title="看整塊 PCB（對位後）">看 PCB</button>
+      <button type="button" class="tb" id="t-zoom" title="框選放大（Z）">框選放大</button>
+      <button type="button" class="tb" id="t-rot" title="旋轉 90°（R）">旋轉 90°</button>
+      <button type="button" class="tb" id="t-up" title="轉成 I/O 端朝下（對位後）">I/O 朝下</button>
+      <button type="button" class="tb" id="t-bg" title="底色：深／淺">底色</button>
+    </div>
+    <canvas id="cv" tabindex="0" aria-label="圖面"></canvas>
+    <div class="drop" id="drop" hidden><div><b>把 DXF 拖到這裡</b><span>或在左邊按「開啟 DXF」</span></div></div>
+    <div class="tag" id="tag" hidden></div>
+    <section class="results" id="results" hidden aria-label="結果"></section>
+    <footer class="status"><span id="st-hint"></span><span id="st-xy" class="num"></span></footer>
+  </main>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="dxf.js?v=__APP_VERSION__"></script>
+<script src="calib.js?v=__APP_VERSION__"></script>
+<script src="app.js?v=__APP_VERSION__"></script>
+</body>
+</html>

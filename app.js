@@ -1,0 +1,791 @@
+/* app.js — 關鍵元件定位（雛形）
+ * 流程：① 元件來源 → ② 圖面（DXF）→ ③ 對位 → ④ 定位元件 → ⑤ 結果（複製／CSV／JSON）
+ * 這一版只讀檔：不連資料庫、不寫回 5G RRU。座標定義與對位數學在 calib.js（單一事實來源）。
+ */
+(function () {
+  'use strict';
+  const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const f1 = v => (v == null || !Number.isFinite(v) ? '—' : (Math.round(v * 10) / 10).toFixed(1));
+  const f2 = v => (v == null || !Number.isFinite(v) ? '—' : (Math.round(v * 100) / 100).toFixed(2));
+  const sgn = v => (v > 0 ? '+' : v < 0 ? '−' : '±') + f1(Math.abs(v));
+  const sgnT = v => (v > 0.005 ? '+' : v < -0.005 ? '−' : '±') + Math.abs(v).toFixed(2);   // 溫度差（0.24 °C 不可顯示成 0.2）
+  const CAT = { RF: { c: '#4da3ff', cl: '#0f6fc6', n: 'RF' }, Digital: { c: '#b39dff', cl: '#5b3fc4', n: 'Digital' }, PWR: { c: '#ffa35c', cl: '#c05a12', n: 'PWR' } };
+  const SLOTS = ['TOP', 'BOTTOM'];
+
+  /* ─────────── 狀態 ─────────── */
+  const S = {
+    step: 1, slot: 'TOP', bg: 'dark',
+    slots: { TOP: newSlot('TOP'), BOTTOM: newSlot('BOTTOM') },
+    proj: null, db: null, rows: [], picks: [], seq: 1,
+    sel: { row: null, pick: null }, undo: [], redo: [],
+    hover: null, hoverIdx: 0, hoverList: [], cand: null, snapV: null,
+    drag: null, zoomBox: false, space: false, alt: false, mouse: null,
+  };
+  function newSlot(id) {
+    return { id, file: '', dxf: null, prims: null, ext: null, layers: [], vis: {}, groups: [], points: [], texts: [], loops: [], lgrid: null,
+      verts: null, vgrid: null, view: { k: 1, rot: 0, tx: 0, ty: 0 }, fitted: false, unit: 1, unitNote: '', dims: [],
+      cfg: { side: '', mode: 'A', edge: 'far', pts: [] }, cal: null };
+  }
+  const cur = () => S.slots[S.slot];
+  const L = () => parseFloat($('#pcb-L').value), W = () => parseFloat($('#pcb-W').value);
+
+  /* ─────────── ACI 色號 → 畫面顏色（依底色調亮度，避免看不見）─────────── */
+  function aciRgb(i) {
+    const base = { 1: [255, 0, 0], 2: [255, 255, 0], 3: [0, 255, 0], 4: [0, 255, 255], 5: [0, 0, 255], 6: [255, 0, 255], 7: [255, 255, 255], 8: [128, 128, 128], 9: [192, 192, 192] };
+    if (base[i]) return base[i];
+    if (i >= 250) { const g = [51, 91, 132, 173, 214, 255][i - 250]; return [g, g, g]; }
+    if (i >= 10 && i <= 249) {
+      const o = (i - 10) % 10, h = Math.floor((i - 10) / 10) * 15, v = [255, 255, 204, 204, 153, 153, 127, 127, 76, 76][o] / 255, s = o % 2 ? 0.5 : 1;
+      const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+      const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+      return [(r + m) * 255, (g + m) * 255, (b + m) * 255].map(Math.round);
+    }
+    return [200, 200, 200];
+  }
+  const lum = ([r, g, b]) => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+  const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+  const colCache = new Map();
+  function colorOf(aci) {
+    const k = S.bg + aci; if (colCache.has(k)) return colCache.get(k);
+    let c = aciRgb(aci);
+    if (aci === 7) c = S.bg === 'dark' ? [232, 238, 246] : [17, 24, 39];
+    else if (S.bg === 'dark') { let t = 0; while (lum(c) < 0.16 && t < 0.9) { t += 0.15; c = mix(aciRgb(aci), [255, 255, 255], t); } }
+    else { let t = 0; while (lum(c) > 0.35 && t < 0.9) { t += 0.15; c = mix(aciRgb(aci), [0, 0, 0], t); } }
+    const s = 'rgb(' + c.join(',') + ')'; colCache.set(k, s); return s;
+  }
+
+  /* ─────────── 畫面變換：圖面 (x, y↑) → 螢幕 ─────────── */
+  const M = v => { const c = Math.cos(v.rot), s = Math.sin(v.rot); return { a: v.k * c, b: -v.k * s, c: -v.k * s, d: -v.k * c, e: v.tx, f: v.ty }; };
+  const toS = (v, x, y) => { const c = Math.cos(v.rot), s = Math.sin(v.rot); return [v.tx + v.k * (c * x - s * y), v.ty - v.k * (s * x + c * y)]; };
+  const toD = (v, X, Y) => { const c = Math.cos(v.rot), s = Math.sin(v.rot), x = (X - v.tx) / v.k, y = (v.ty - Y) / v.k; return [c * x + s * y, -s * x + c * y]; };
+  function anchor(v, P, X, Y) { const c = Math.cos(v.rot), s = Math.sin(v.rot); v.tx = X - v.k * (c * P[0] - s * P[1]); v.ty = Y + v.k * (s * P[0] + c * P[1]); }
+  const cv = $('#cv'), ctx = cv.getContext('2d');
+  let cw = 0, chh = 0, dpr = 1;
+  const SAFE = { t: 54, b: 40, l: 16, r: 16 };
+  function fitBox(sl, box, pad = 0.06) {
+    const v = sl.view, c = Math.cos(v.rot), s = Math.sin(v.rot);
+    const pts = [[box.x0, box.y0], [box.x1, box.y0], [box.x1, box.y1], [box.x0, box.y1]].map(([x, y]) => [c * x - s * y, s * x + c * y]);
+    const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+    const bw = Math.max(1e-6, Math.max(...xs) - Math.min(...xs)), bh = Math.max(1e-6, Math.max(...ys) - Math.min(...ys));
+    const aw = cw - SAFE.l - SAFE.r, ah = chh - SAFE.t - SAFE.b;
+    v.k = Math.min(aw / bw, ah / bh) * (1 - pad * 2);
+    anchor(v, [(box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2], SAFE.l + aw / 2, SAFE.t + ah / 2);
+  }
+
+  /* ─────────── 載入 DXF ─────────── */
+  const isDefOff = (name, ly) => (ly && (ly.off || ly.frozen)) || /^PIN_|SOLDERMASK|PASTE|DRILL/i.test(name);
+  async function loadDrawing(file) {
+    const sl = cur(), ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (ext === 'dwg') return toast('DWG 排在第二階段。目前請先在 AutoCAD「另存新檔 → AutoCAD 2000 DXF」再開。', true);
+    if (ext === 'pdf') return toast('PDF 排在第二階段，目前只支援 DXF。', true);
+    if (S.picks.some(p => p.slot === sl.id) && !confirm(sl.id + ' 圖已經點了元件。換一張圖會清掉這張圖的對位與點位，確定嗎？')) return;
+    toast('讀取中…');
+    await new Promise(r => setTimeout(r, 30));
+    try {
+      const t0 = performance.now(), buf = await file.arrayBuffer();
+      const text = DXF.decodeBuffer(buf), dxf = DXF.parse(text), prims = DXF.flatten(dxf);
+      if (!prims.length) throw new Error('檔案裡沒有可以畫的圖元（模型空間是空的）');
+      const fresh = newSlot(sl.id);
+      Object.assign(sl, fresh, { file: file.name, dxf, prims, ext: DXF.extents(prims) });
+      const cnt = {}; prims.forEach(p => { cnt[p.layer] = (cnt[p.layer] || 0) + 1; });
+      sl.layers = Object.keys(cnt).sort((a, b) => a.localeCompare(b)).map(n => ({ name: n, n: cnt[n], color: (dxf.layers[n] || {}).color || 7, defOff: isDefOff(n, dxf.layers[n]) }));
+      sl.layers.forEach(l => { sl.vis[l.name] = !l.defOff; });
+      buildGroups(sl);
+      sl.loops = DXF.buildLoops(prims); buildLoopGrid(sl);
+      sl.verts = DXF.vertices(prims); buildVertGrid(sl);
+      const u = dxf.header.insunits;
+      sl.unit = DXF.UNIT_MM[u] || 1;
+      sl.unitNote = u === 4 ? 'mm' : u ? (DXF.UNIT_NAME[u] || '代碼 ' + u) + '（換算成 mm）' : '未標單位 → 當作 mm，對位時用 PCB 寬驗證';
+      sl.dims = DXF.dimCheck(dxf);
+      sl.loadMs = Math.round(performance.now() - t0);
+      S.picks = S.picks.filter(p => p.slot !== sl.id); S.undo = []; S.redo = [];
+      sl.fitted = false; sizeCanvas(); fitBox(sl, sl.ext); sl.fitted = true;
+      hideToast(); renderAll();
+      if (S.step < 2) goStep(2);
+    } catch (e) { console.error(e); toast('讀不了這個檔案：' + e.message, true); }
+  }
+  function buildGroups(sl) {
+    const map = new Map();
+    for (const p of sl.prims) {
+      if (p.k === 'X') { sl.points.push(p); continue; }
+      if (p.k === 'T') { sl.texts.push(p); continue; }
+      const key = p.layer + '\u0001' + p.c;
+      if (!map.has(key)) map.set(key, { layer: p.layer, c: p.c, path: new Path2D() });
+      const P = map.get(key).path;
+      if (p.k === 'L') { P.moveTo(p.x1, p.y1); P.lineTo(p.x2, p.y2); }
+      else if (p.k === 'A') { P.moveTo(p.cx + p.r * Math.cos(p.a0), p.cy + p.r * Math.sin(p.a0)); P.arc(p.cx, p.cy, p.r, p.a0, p.a1, false); }
+      else if (p.k === 'C') { P.moveTo(p.cx + p.r, p.cy); P.arc(p.cx, p.cy, p.r, 0, Math.PI * 2, false); }
+      else if (p.k === 'P') { p.pts.forEach((q, i) => (i ? P.lineTo(q[0], q[1]) : P.moveTo(q[0], q[1]))); if (p.closed) P.closePath(); }
+    }
+    sl.groups = [...map.values()];
+  }
+  function buildLoopGrid(sl) {
+    const e = sl.ext, cs = Math.max(e.x1 - e.x0, e.y1 - e.y0) / 256 || 1, g = new Map(), big = [];
+    sl.loops.forEach((lp, i) => {
+      const gx0 = Math.floor(lp.x0 / cs), gx1 = Math.floor(lp.x1 / cs), gy0 = Math.floor(lp.y0 / cs), gy1 = Math.floor(lp.y1 / cs);
+      if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 900) { big.push(i); return; }
+      for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) { const k = gx + ',' + gy; if (!g.has(k)) g.set(k, []); g.get(k).push(i); }
+    });
+    sl.lgrid = { cs, g, big };
+  }
+  function buildVertGrid(sl) {
+    const e = sl.ext, cs = Math.max(e.x1 - e.x0, e.y1 - e.y0) / 512 || 1, g = new Map();
+    sl.verts.forEach((p, i) => { const k = Math.floor(p[0] / cs) + ',' + Math.floor(p[1] / cs); if (!g.has(k)) g.set(k, []); g.get(k).push(i); });
+    sl.vgrid = { cs, g };
+  }
+  /* 游標下的外框（只看顯示中的圖層），由小到大 */
+  function loopsAt(sl, x, y) {
+    if (!sl.lgrid) return [];
+    const { cs, g, big } = sl.lgrid, ids = (g.get(Math.floor(x / cs) + ',' + Math.floor(y / cs)) || []).concat(big);
+    const maxA = sl.cal ? 0.2 * sl.cal.L * sl.cal.W / (sl.cal.s * sl.cal.s) : 0.2 * (sl.ext.x1 - sl.ext.x0) * (sl.ext.y1 - sl.ext.y0);
+    const minA = 0.2 / Math.pow(sl.cal ? sl.cal.s : sl.unit, 2);
+    const hit = ids.map(i => sl.loops[i]).filter(lp => sl.vis[lp.layer] && lp.area >= minA && lp.area <= maxA && DXF.pointInLoop(lp, x, y)).sort((a, b) => a.area - b.area);
+    // 不同圖層畫了同一個外框（例：PA 圖層與絲印）→ 只留一個，[ ] 換外框時才看得出差別
+    const tol = 0.01 / (sl.cal ? sl.cal.s : sl.unit), out = [];
+    for (const lp of hit) if (!out.some(o => Math.abs(o.cx - lp.cx) < tol && Math.abs(o.cy - lp.cy) < tol && Math.abs(o.w - lp.w) < tol && Math.abs(o.h - lp.h) < tol)) out.push(lp);
+    return out;
+  }
+  function nearestVertex(sl, x, y, rUnits) {
+    if (!sl.vgrid) return null;
+    const { cs, g } = sl.vgrid, n = Math.ceil(rUnits / cs), gx = Math.floor(x / cs), gy = Math.floor(y / cs);
+    let best = null, bd = rUnits;
+    for (let i = -n; i <= n; i++) for (let j = -n; j <= n; j++) for (const id of g.get((gx + i) + ',' + (gy + j)) || []) {
+      const p = sl.verts[id]; if (!sl.vis[layerOfVert(sl, id)]) continue;
+      const d = Math.hypot(p[0] - x, p[1] - y); if (d < bd) { bd = d; best = p; }
+    }
+    return best;
+  }
+  // 端點的圖層：vertices() 依 prims 順序產生 → 建一張對照表
+  function layerOfVert(sl, id) {
+    if (!sl._vl) { sl._vl = []; for (const p of sl.prims) { const n = p.k === 'L' || p.k === 'A' ? 2 : p.k === 'C' || p.k === 'X' ? 1 : p.k === 'P' ? p.pts.length : 0; for (let i = 0; i < n; i++) sl._vl.push(p.layer); } }
+    return sl._vl[id];
+  }
+
+  /* ─────────── 繪圖 ─────────── */
+  function sizeCanvas() {
+    const r = cv.getBoundingClientRect(); dpr = window.devicePixelRatio || 1;
+    cw = r.width; chh = r.height; cv.width = Math.round(cw * dpr); cv.height = Math.round(chh * dpr);
+  }
+  let rafOn = false;
+  const redraw = () => { if (!rafOn) { rafOn = true; requestAnimationFrame(() => { rafOn = false; draw(); }); } };
+  function draw() {
+    const sl = cur(), dark = S.bg === 'dark';
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = dark ? '#0a1320' : '#ffffff'; ctx.fillRect(0, 0, cv.width, cv.height);
+    if (!sl.prims) return;
+    const m = M(sl.view);
+    ctx.setTransform(m.a * dpr, m.b * dpr, m.c * dpr, m.d * dpr, m.e * dpr, m.f * dpr);
+    ctx.lineWidth = 1 / sl.view.k; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    for (const gr of sl.groups) if (sl.vis[gr.layer]) { ctx.strokeStyle = colorOf(gr.c); ctx.stroke(gr.path); }
+    for (const t of sl.texts) if (sl.vis[t.layer] && t.h * sl.view.k > 4) {
+      ctx.save(); ctx.translate(t.x, t.y); ctx.rotate(t.rot); ctx.scale(1, -1); ctx.fillStyle = colorOf(t.c); ctx.font = t.h + 'px sans-serif'; ctx.fillText(t.s, 0, 0); ctx.restore();
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (const p of sl.points) if (sl.vis[p.layer]) { const [X, Y] = toS(sl.view, p.x, p.y); ctx.strokeStyle = colorOf(p.c); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(X - 3, Y - 3); ctx.lineTo(X + 3, Y + 3); ctx.moveTo(X + 3, Y - 3); ctx.lineTo(X - 3, Y + 3); ctx.stroke(); }
+    drawOverlay(sl);
+  }
+  const OV = () => S.bg === 'dark'
+    ? { pcb: '#7fd3ff', io: '#00e0c6', lab: '#ffffff', labBg: 'rgba(10,19,32,.85)', amber: '#ffd166', sel: '#ffd166', box: '#7fd3ff', cand: '#ffd166', pt: '#ffffff' }
+    : { pcb: '#0079c8', io: '#00897b', lab: '#0f1b2d', labBg: 'rgba(255,255,255,.9)', amber: '#b26a00', sel: '#b26a00', box: '#0079c8', cand: '#b26a00', pt: '#0f1b2d' };
+  function label(X, Y, txt, color, bg, align = 'center', size = 12) {
+    ctx.font = '600 ' + size + 'px ' + getComputedStyle(document.body).fontFamily;
+    const w = ctx.measureText(txt).width + 10, h = size + 8, x = align === 'center' ? X - w / 2 : align === 'right' ? X - w : X;
+    ctx.fillStyle = bg; ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, Y - h / 2, w, h, 5) : ctx.rect(x, Y - h / 2, w, h); ctx.fill();
+    ctx.fillStyle = color; ctx.textBaseline = 'middle'; ctx.fillText(txt, x + 5, Y + 0.5);
+  }
+  function polyS(sl, pts, close = true) { ctx.beginPath(); pts.forEach((p, i) => { const [X, Y] = toS(sl.view, p[0], p[1]); i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); }); if (close) ctx.closePath(); }
+  function drawOverlay(sl) {
+    const o = OV(), cal = sl.cal;
+    // 對位結果：PCB 外框、I/O 端、左緣、高度方向
+    if (cal) {
+      const [c0, c1, c2, c3] = cal.corners;
+      ctx.setLineDash([7, 5]); ctx.strokeStyle = o.pcb; ctx.lineWidth = 1.5; polyS(sl, cal.corners); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = o.io; ctx.lineWidth = 4; polyS(sl, [c0, c1], false); ctx.stroke();
+      ctx.lineWidth = 3; ctx.strokeStyle = o.pcb; polyS(sl, [c0, c3], false); ctx.stroke();
+      const sc = p => toS(sl.view, p[0], p[1]), mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      const out = (p, dirD, px) => { const a = sc(p), b = sc([p[0] + dirD[0], p[1] + dirD[1]]), l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return [a[0] + (b[0] - a[0]) / l * px, a[1] + (b[1] - a[1]) / l * px]; };
+      const nI = [-cal.n[0], -cal.n[1]], zI = [-cal.z[0], -cal.z[1]];
+      let p = out(mid(c0, c1), nI, 18); label(p[0], p[1], 'I/O 端（高度 0）', o.io, o.labBg);
+      p = out(mid(c3, c2), cal.n, 18); label(p[0], p[1], '遠端（高度 ' + f1(cal.L) + '）', o.lab, o.labBg);
+      p = out(mid(c0, c3), zI, 18); label(p[0], p[1], '橫向 0（左緣）', o.pcb, o.labBg);
+      p = out(mid(c1, c2), cal.z, 18); label(p[0], p[1], '橫向 ' + f1(cal.W), o.lab, o.labBg);
+      // 高度箭頭
+      const a = sc(mid(c0, c1)), b = sc(Calib.toDrawing(cal, Math.min(cal.L * 0.25, 60), cal.W / 2));
+      ctx.strokeStyle = o.io; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      const ang = Math.atan2(b[1] - a[1], b[0] - a[0]); ctx.beginPath(); ctx.moveTo(b[0], b[1]); ctx.lineTo(b[0] - 10 * Math.cos(ang - 0.4), b[1] - 10 * Math.sin(ang - 0.4)); ctx.lineTo(b[0] - 10 * Math.cos(ang + 0.4), b[1] - 10 * Math.sin(ang + 0.4)); ctx.closePath(); ctx.fillStyle = o.io; ctx.fill();
+      label(b[0], b[1] - 14, '高度 ↑', o.io, o.labBg, 'center', 11);
+    }
+    // 對位點
+    if (S.step === 3 || !cal) sl.cfg.pts.forEach((pt, i) => {
+      if (!pt) return; const [X, Y] = toS(sl.view, pt[0], pt[1]);
+      ctx.fillStyle = o.amber; ctx.beginPath(); ctx.arc(X, Y, 9, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#2a1600'; ctx.font = '700 11px ' + getComputedStyle(document.body).fontFamily; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(String(i + 1), X, Y + 0.5); ctx.textAlign = 'left';
+    });
+    if (S.step === 3 && S.snapV) { const [X, Y] = toS(sl.view, S.snapV[0], S.snapV[1]); ctx.strokeStyle = o.amber; ctx.lineWidth = 2; ctx.strokeRect(X - 6, Y - 6, 12, 12); }
+    // 目前選的那一列：5G RRU 目前的高度（虛線）
+    const row = selRow();
+    if (cal && row && Number.isFinite(row.curH)) {
+      const a = Calib.toDrawing(cal, row.curH, 0), b = Calib.toDrawing(cal, row.curH, cal.W);
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = o.amber; ctx.lineWidth = 1.5; polyS(sl, [a, b], false); ctx.stroke(); ctx.setLineDash([]);
+      const p = toS(sl.view, b[0], b[1]); label(p[0] + 6, p[1], '5G RRU 目前 ' + f1(row.curH), o.amber, o.labBg, 'left', 11);
+    }
+    // 游標下的外框
+    if (S.step === 4 && S.hover && !S.drag) {
+      ctx.strokeStyle = o.amber; ctx.lineWidth = 2; ctx.fillStyle = S.bg === 'dark' ? 'rgba(255,209,102,.14)' : 'rgba(178,106,0,.10)';
+      polyS(sl, S.hover.pts); ctx.fill(); ctx.stroke();
+      const [X, Y] = toS(sl.view, S.hover.cx, S.hover.cy); ctx.beginPath(); ctx.arc(X, Y, 3, 0, Math.PI * 2); ctx.fillStyle = o.amber; ctx.fill();
+    }
+    // 同外形候選
+    if (S.cand && S.cand.slot === sl.id) {
+      ctx.setLineDash([5, 4]); ctx.strokeStyle = o.cand; ctx.lineWidth = 2;
+      S.cand.loops.forEach(lp => { polyS(sl, lp.pts); ctx.stroke(); }); ctx.setLineDash([]);
+    }
+    // 點位
+    const byRow = new Map(); S.picks.forEach(p => { if (!byRow.has(p.row)) byRow.set(p.row, []); byRow.get(p.row).push(p); });
+    for (const [rid, ps] of byRow) {
+      const r = rowById(rid); if (!r) continue;
+      const num = numbered(rid), col = S.bg === 'dark' ? CAT[r.cat].c : CAT[r.cat].cl, isSel = S.sel.row === rid;
+      ps.forEach(p => {
+        if (p.slot !== sl.id) return;
+        const [X, Y] = toS(sl.view, p.p[0], p.p[1]), n = num.indexOf(p) + 1;
+        ctx.strokeStyle = col; ctx.lineWidth = isSel ? 2.2 : 1.6;
+        ctx.beginPath(); ctx.moveTo(X - 9, Y); ctx.lineTo(X + 9, Y); ctx.moveTo(X, Y - 9); ctx.lineTo(X, Y + 9); ctx.stroke();
+        ctx.beginPath(); ctx.arc(X, Y, 5, 0, Math.PI * 2); ctx.stroke();
+        if (S.sel.pick === p.id) { ctx.strokeStyle = o.sel; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(X, Y, 12, 0, Math.PI * 2); ctx.stroke(); }
+        label(X + 12, Y - 12, (isSel ? r.name.slice(0, 18) + ' ' : '') + '#' + n, isSel ? o.lab : col, o.labBg, 'left', 11);
+      });
+    }
+    // 拖框
+    if (S.drag && S.drag.box) { const d = S.drag; ctx.setLineDash([4, 3]); ctx.strokeStyle = o.box; ctx.lineWidth = 1.5; ctx.strokeRect(Math.min(d.x0, d.x), Math.min(d.y0, d.y), Math.abs(d.x - d.x0), Math.abs(d.y - d.y0)); ctx.setLineDash([]); }
+  }
+
+  /* ─────────── 元件來源 ─────────── */
+  const rowById = id => S.rows.find(r => r.id === id);
+  const selRow = () => rowById(S.sel.row);
+  const picksOf = rid => S.picks.filter(p => p.row === rid);
+  const numbered = rid => Calib.numberPicks(picksOf(rid).map(p => Object.assign(p, { q: pickQ(p) || { h: 0, w: 0 } })));
+  function pickQ(p) { const cal = S.slots[p.slot].cal; return cal ? Calib.toPcb(cal, p.p) : null; }
+  const BT_SIDE = { 'Copper Coin': 'filter', 'Thermal Via': 'filter', 'IC top': 'hsk', 'Metal Face': 'hsk', None: 'hsk' };
+  function rowsFromProject(p) {
+    const out = [], l3 = (p.layout3d && p.layout3d.posW) || {};
+    [['rf_data', 'RF'], ['digital_data', 'Digital'], ['pwr_data', 'PWR']].forEach(([key, cat]) => (p[key] || []).forEach(c => {
+      const name = String(c.Component || '').trim() || '(未命名)', qty = Math.round(parseFloat(c.Qty)) || 0, s = (c.Type || '') + ' ' + name;
+      const padL = parseFloat(c.Pad_L), padW = parseFloat(c.Pad_W);
+      let skip = '';
+      if (qty <= 0) skip = '數量 0';
+      else if (/filter/i.test(s) && !(padL > 0)) skip = '不在 PCB 上（腔體濾波器）';
+      else if (c._excluded) skip = '在 5G RRU 被排除（👁）';
+      out.push({ id: 'r' + (S.seq++), name, qty, cat, cid: c._cid || null, curH: Number.isFinite(parseFloat(c['Height(mm)'])) ? parseFloat(c['Height(mm)']) : null,
+        curW: c._cid && Array.isArray(l3[c._cid]) ? l3[c._cid] : null, padL: padL > 0 ? padL : null, padW: padW > 0 ? padW : null,
+        side: BT_SIDE[c.Board_Type] || null, bt: c.Board_Type || '', skip });
+    }));
+    return out;
+  }
+  function useProject(p, name, id) {
+    if (S.picks.length && !confirm('換專案會清掉目前所有的點位，確定嗎？')) return false;
+    S.picks = []; S.undo = []; S.redo = []; S.sel = { row: null, pick: null }; S.cand = null;
+    S.proj = { name, id: id || null, src: S.projSrc || '' };
+    S.rows = rowsFromProject(p);
+    const g = p.global_params || {};
+    const lp = parseFloat(g.L_pcb), wp = parseFloat(g.W_pcb);
+    $('#pcb-L').value = lp > 0 ? lp : ''; $('#pcb-W').value = wp > 0 ? wp : '';
+    $('#pcb-src').textContent = lp > 0 && wp > 0 ? 'PCB 尺寸取自專案（5G RRU 參數控制台的 L_pcb × W_pcb）；可以改。' : '這個專案沒有存 PCB 尺寸（還沒在 5G RRU 存過參數控制台）→ 請自己填。';
+    recalAll(); renderAll(); return true;
+  }
+  function onProjFile(file) {
+    S.projSrc = file.name;
+    file.text().then(t => {
+      let obj; try { obj = JSON.parse(t); } catch (e) { return toast('不是 JSON 檔：' + e.message, true); }
+      if (obj && obj.projects && typeof obj.projects === 'object') {
+        S.db = obj;
+        const ids = Object.keys(obj.projects).sort((a, b) => String(obj.projects[a].project_name || a).localeCompare(String(obj.projects[b].project_name || b)));
+        $('#proj-sel').innerHTML = '<option value="">— 選一個專案 —</option>' + ids.map(id => '<option value="' + esc(id) + '">' + esc(obj.projects[id].project_name || id) + '</option>').join('');
+        $('#proj-pick').hidden = false; $('#proj-sel').focus();
+        toast('資料庫備份裡有 ' + ids.length + ' 個專案，請選一個。');
+      } else if (obj && (obj.rf_data || obj.digital_data || obj.pwr_data)) {
+        S.db = null; $('#proj-pick').hidden = true; useProject(obj, obj.project_name || file.name.replace(/\.json$/i, ''));
+      } else toast('看不懂這個檔案：不是 5G RRU 的專案檔，也不是資料庫備份（thermal_db.json）。', true);
+    });
+  }
+
+  /* ─────────── 對位 ─────────── */
+  function calSteps(sl) {
+    const c = sl.cfg;
+    if (c.mode === 'A') return ['I/O 端板邊的一個角', 'I/O 端板邊的另一個角', '遠端（對面）任一個角'];
+    const e = c.edge === 'far' ? '遠端板邊' : 'I/O 端板邊';
+    return [e + '的一個角', e + '的另一個角', '板子內側任一點（例如任何一個元件）'];
+  }
+  function solveSlot(sl) {
+    const c = sl.cfg;
+    if (!sl.prims) { sl.cal = null; sl.calRes = null; return; }
+    const r = Calib.solve({ mode: c.mode, edge: c.edge, side: c.side, L: L(), W: W(), unit: sl.unit, pts: c.pts });
+    sl.calRes = r; sl.cal = r.ok ? r : null;
+  }
+  function recalAll() { SLOTS.forEach(k => { const sl = S.slots[k]; if (sl.cfg.pts.length >= 3) solveSlot(sl); }); }
+  function calClick(sl, pt) {
+    const c = sl.cfg;
+    if (c.pts.length >= 3) c.pts = [];
+    c.pts.push(pt);
+    if (c.pts.length === 3) {
+      solveSlot(sl);
+      if (sl.cal) { ioDown(sl); toast(sl.calRes.warns.length ? '對位完成（有 ' + sl.calRes.warns.length + ' 項提醒，見左邊）' : '對位完成 ✓  下一步：定位元件'); }
+    }
+    renderCal(); renderSteps(); redraw();
+    if (c.pts.length === 3) { const box = $('#cal-res'); if (!box.hidden) box.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }   // 結果卡片常在側欄下方看不到
+  }
+  function ioDown(sl) {
+    if (!sl.cal) return;
+    const v = sl.view, cx = SAFE.l + (cw - SAFE.l - SAFE.r) / 2, cy = SAFE.t + (chh - SAFE.t - SAFE.b) / 2, P = toD(v, cx, cy);
+    v.rot = Math.PI / 2 - Math.atan2(sl.cal.n[1], sl.cal.n[0]);
+    anchor(v, P, cx, cy); redraw();
+  }
+
+  /* ─────────── 定位 ─────────── */
+  function rowOrder() { return ['RF', 'Digital', 'PWR'].flatMap(c => S.rows.filter(r => r.cat === c)); }
+  function nextUnplaced(fromId) {
+    const rs = rowOrder().filter(r => !r.skip), i0 = Math.max(0, rs.findIndex(r => r.id === fromId));
+    for (let k = 0; k < rs.length; k++) { const r = rs[(i0 + k) % rs.length]; if (picksOf(r.id).length < r.qty) return r; }
+    return null;
+  }
+  function addPicks(list, label) {
+    list.forEach(p => { p.id = 'p' + (S.seq++); S.picks.push(p); });
+    S.undo.push({ add: list.slice(), del: [] }); S.redo = [];
+    afterPick(list[list.length - 1], label);
+  }
+  function afterPick(last) {
+    const r = rowById(last.row);
+    S.sel.pick = last.id;
+    if (r && picksOf(r.id).length >= r.qty) { const n = nextUnplaced(r.id); if (n && n.id !== r.id) { S.sel.row = n.id; S.sel.pick = null; } }
+    renderRows(); renderSteps(); redraw();
+  }
+  function placeAt(sl, pt, src, extra = {}) {
+    const r = selRow();
+    if (!sl.cal) return toast('這張圖還沒對位 → 先到 ③ 對位', true);
+    if (!r) return toast('先在左邊選一個元件', true);
+    if (r.skip) return toast('這一列不需要定位（' + r.skip + '）', true);
+    if (picksOf(r.id).length >= r.qty) { const n = nextUnplaced(r.id); if (n) { S.sel.row = n.id; renderRows(); return toast('「' + r.name + '」已經點滿 ' + r.qty + ' 顆，改點「' + n.name + '」'); } return toast('全部元件都點完了 ✓ 到 ⑤ 看結果'); }
+    const q = Calib.toPcb(sl.cal, pt);
+    if (!Calib.inside(sl.cal, q)) toast('這一點在 PCB 外面（高度 ' + f1(q.h) + '、橫向 ' + f1(q.w) + '）。確定點對了嗎？可以按 Ctrl+Z 復原', true);
+    S.cand = null;
+    addPicks([Object.assign({ row: r.id, slot: sl.id, p: pt, src }, extra)]);
+    if (extra.loop) findCands(sl, r, extra.loop);
+  }
+  function usedNear(sl, x, y) { const tol = 1 / (sl.cal ? sl.cal.s : 1); return S.picks.some(p => p.slot === sl.id && Math.hypot(p.p[0] - x, p.p[1] - y) < tol); }
+  function findCands(sl, r, lp) {
+    const left = r.qty - picksOf(r.id).length; if (left <= 0) { renderCand(); return; }
+    const same = sl.loops.filter(o => o !== lp && o.layer === lp.layer && DXF.sameShape(o, lp) && !usedNear(sl, o.cx, o.cy) && Calib.inside(sl.cal, Calib.toPcb(sl.cal, [o.cx, o.cy]), 1));
+    // 同一個中心只留一個（例：絲印裡外兩圈）
+    const uniq = []; same.forEach(o => { if (!uniq.some(u => Math.hypot(u.cx - o.cx, u.cy - o.cy) < 0.01)) uniq.push(o); });
+    S.cand = uniq.length ? { slot: sl.id, row: r.id, loops: uniq, left } : null;
+    renderCand(); redraw();
+  }
+  function acceptCand() {
+    const c = S.cand; if (!c || c.loops.length !== c.left) return false;
+    const sl = S.slots[c.slot];
+    addPicks(c.loops.map(lp => ({ row: c.row, slot: c.slot, p: [lp.cx, lp.cy], src: 'loop', size: [lp.w, lp.h], layer: lp.layer })));
+    S.cand = null; renderCand(); toast('已採用 ' + c.loops.length + ' 個同外形'); return true;
+  }
+  function delPick(id) {
+    const p = S.picks.find(x => x.id === id); if (!p) return;
+    S.picks = S.picks.filter(x => x !== p); S.undo.push({ add: [], del: [p] }); S.redo = [];
+    if (S.sel.pick === id) S.sel.pick = null; S.cand = null; renderAll();
+  }
+  function undo() {
+    const a = S.undo.pop(); if (!a) return toast('沒有可以復原的動作');
+    S.picks = S.picks.filter(p => !a.add.includes(p)).concat(a.del); S.redo.push(a); S.cand = null; renderAll();
+  }
+  function redo() {
+    const a = S.redo.pop(); if (!a) return;
+    S.picks = S.picks.filter(p => !a.del.includes(p)).concat(a.add); S.undo.push(a); renderAll();
+  }
+
+  /* ─────────── 畫面：步驟、面板 ─────────── */
+  function stepDone(n) {
+    const rowsOk = S.rows.some(r => !r.skip);
+    if (n === 1) return L() > 0 && W() > 0 && rowsOk;
+    if (n === 2) return SLOTS.some(k => S.slots[k].prims);
+    if (n === 3) return SLOTS.some(k => S.slots[k].cal);
+    if (n === 4) return rowsOk && S.rows.filter(r => !r.skip).every(r => picksOf(r.id).length >= r.qty);
+    return false;
+  }
+  function renderSteps() {
+    $$('.steps button').forEach(b => { const n = +b.dataset.step; b.classList.toggle('done', stepDone(n) && n !== S.step); if (n === S.step) b.setAttribute('aria-current', 'step'); else b.removeAttribute('aria-current'); });
+    $$('[data-slotname]').forEach(e => { e.textContent = S.slot + ' 圖'; });
+    $$('.slot-tabs button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.slot === S.slot)));
+    SLOTS.forEach(k => { const sl = S.slots[k], e = $('[data-fname="' + k + '"]'); e.textContent = sl.file ? (sl.cal ? '✓ ' : '') + sl.file : '未載入'; });
+    const sl = cur();
+    $('#drop').hidden = !!sl.prims; $('#t-pcb').disabled = $('#t-up').disabled = !sl.cal;
+    renderHint();
+  }
+  function goStep(n) {
+    S.step = n; S.zoomBox = false; $('#t-zoom').setAttribute('aria-pressed', 'false');
+    $$('.panel').forEach(p => { p.hidden = +p.dataset.panel !== n; });
+    $('#results').hidden = n !== 5; if (n === 5) renderResults();
+    if (n === 4 && !S.sel.row) { const r = nextUnplaced(null); if (r) S.sel.row = r.id; }
+    renderAll(); $('#side').scrollTop = 0;
+  }
+  function renderHint() {
+    const sl = cur(), h = $('#st-hint');
+    let t = '';
+    if (!sl.prims) t = '把 DXF 拖到畫面上，或在左邊按「開啟 DXF」';
+    else if (S.zoomBox) t = '拖一個框放大（Esc 取消）';
+    else if (S.step === 3) {
+      if (!sl.cfg.side) t = '先選「這張圖從哪一面看」';
+      else if (sl.cfg.pts.length < 3) t = '點第 ' + (sl.cfg.pts.length + 1) + ' 點：' + calSteps(sl)[sl.cfg.pts.length] + '（會吸附到端點；按住 Alt 不吸附）';
+      else t = sl.cal ? '對位完成 ✓ 要重來就按「重新點」' : '對位沒有成功，見左邊說明';
+    } else if (S.step === 4) {
+      const r = selRow();
+      t = !sl.cal ? '這張圖還沒對位 → 先到 ③' : r ? '「' + r.name + '」第 ' + (picksOf(r.id).length + 1) + '／' + r.qty + ' 顆：點中心或拖框 · Enter 下一列 · Ctrl+Z 復原 · [ ] 換外框' : '在左邊選一個元件';
+    } else t = '滾輪縮放 · 右鍵／中鍵拖曳平移（或按住空白鍵）· Z 框選放大 · F 看全部 · R 旋轉';
+    h.innerHTML = esc(t);
+  }
+  function renderProj() {
+    const info = $('#proj-info');
+    if (!S.proj) { info.hidden = true; }
+    else {
+      info.hidden = false;
+      const n = S.rows.filter(r => !r.skip), inst = n.reduce((a, r) => a + r.qty, 0);
+      info.innerHTML = '<div class="kv"><span>專案</span><b>' + esc(S.proj.name) + '</b><span>來源</span><span>' + esc(S.proj.src) + '</span><span>要定位</span><span><span class="num">' + n.length + '</span> 列、<span class="num">' + inst + '</span> 顆</span></div>';
+    }
+    const act = S.rows.filter(r => !r.skip);
+    $('#row-cnt').textContent = S.rows.length ? act.length + ' 列' : '';
+    $('#row-brief').innerHTML = S.rows.length
+      ? ['RF', 'Digital', 'PWR'].map(c => { const rs = act.filter(r => r.cat === c); return rs.length ? '<div><b style="color:' + CAT[c].c + '">' + c + '</b> ' + rs.map(r => '<span class="chip">' + esc(r.name) + ' ×' + r.qty + '</span>').join('') + '</div>' : ''; }).join('') +
+        (S.rows.some(r => r.skip) ? '<div class="hint">略過：' + S.rows.filter(r => r.skip).map(r => esc(r.name) + '（' + esc(r.skip) + '）').join('、') + '</div>' : '')
+      : '<span class="hint">還沒有元件。開專案檔，或在下面自己新增。</span>';
+    ['#pcb-L', '#pcb-W'].forEach(id => $(id).classList.toggle('bad', !(parseFloat($(id).value) > 0)));
+  }
+  function renderDxfInfo() {
+    const sl = cur(), box = $('#dxf-info');
+    if (!sl.prims) { box.hidden = true; $('#layers').innerHTML = ''; $('#layer-cnt').textContent = ''; return; }
+    box.hidden = false;
+    const e = sl.ext, dims = sl.dims, dOk = dims.length && dims.every(d => Math.abs(d.ratio - 1) < 0.002);
+    box.innerHTML = '<div class="kv"><span>檔案</span><b>' + esc(sl.file) + '</b>' +
+      '<span>格式</span><span>' + esc(sl.dxf.header.version || '—') + '（' + sl.loadMs + ' ms）</span>' +
+      '<span>單位</span><span' + (sl.dxf.header.insunits === 4 ? ' class="ok"' : ' class="warn-t"') + '>' + esc(sl.unitNote) + '</span>' +
+      '<span>標註</span><span>' + (dims.length ? (dOk ? '<span class="ok">' + dims.length + ' 個標註的數值＝圖上長度 → 1:1 ✓</span>' : '<span class="warn-t">' + dims.filter(d => Math.abs(d.ratio - 1) >= 0.002).length + ' 個標註數值跟圖上長度不同</span>') : '沒有標註') + '</span>' +
+      '<span>範圍</span><span class="num">' + f1(e.x1 - e.x0) + ' × ' + f1(e.y1 - e.y0) + '</span>' +
+      '<span>圖元</span><span><span class="num">' + sl.prims.length.toLocaleString() + '</span>，封閉外框 <span class="num">' + sl.loops.length.toLocaleString() + '</span></span></div>';
+    $('#layer-cnt').textContent = sl.layers.filter(l => sl.vis[l.name]).length + '／' + sl.layers.length + ' 顯示';
+    $('#layers').innerHTML = sl.layers.map(l => '<li><label><input type="checkbox" data-layer="' + esc(l.name) + '"' + (sl.vis[l.name] ? ' checked' : '') + '><span class="sw" style="background:' + colorOf(l.color) + '"></span><span class="ln" title="' + esc(l.name) + '">' + esc(l.name) + '</span><span class="lc">' + l.n.toLocaleString() + '</span></label></li>').join('');
+  }
+  function renderCal() {
+    const sl = cur(), c = sl.cfg;
+    $$('input[name=side]').forEach(i => { i.checked = i.value === c.side; });
+    $$('input[name=mode]').forEach(i => { i.checked = i.value === c.mode; });
+    $('#edge-field').hidden = c.mode !== 'B'; $('#edge-sel').value = c.edge;
+    const other = S.slots[S.slot === 'TOP' ? 'BOTTOM' : 'TOP'];
+    $('#side-hint').innerHTML = !c.side && other.cfg.side
+      ? '另一張圖選的是「' + (other.cfg.side === 'filter' ? '濾波器側' : '散熱器側') + '」。TOP／BOTTOM 一般是從相反的兩面看 → <button type="button" class="btn sm" id="side-suggest">用「' + (other.cfg.side === 'filter' ? '散熱器側' : '濾波器側') + '」</button>'
+      : '選錯面只會讓左右（橫向）相反，高度不受影響；但 3D 會對不起來，請確認。';
+    const steps = calSteps(sl);
+    $('#cal-steps').innerHTML = steps.map((t, i) => {
+      const p = c.pts[i], st = p ? 'done' : i === c.pts.length && c.side && sl.prims ? 'now' : '';
+      return '<li class="' + st + '"><i>' + (i + 1) + '</i><span>' + esc(t) + (p ? '<small>' + f2(p[0]) + ', ' + f2(p[1]) + '</small>' : '') + '</span></li>';
+    }).join('');
+    const r = sl.calRes, box = $('#cal-res');
+    if (!sl.prims) { box.hidden = false; box.className = 'card warn'; box.textContent = '這張圖還沒載入 DXF → 先到 ②'; return; }
+    if (!r || c.pts.length < 3) { box.hidden = true; return; }
+    box.hidden = false;
+    if (!r.ok) { box.className = 'card bad'; box.innerHTML = '<b>對位沒有成功</b><br>' + esc(r.err); return; }
+    box.className = 'card';
+    const ms = r.measured;
+    box.innerHTML = '<b class="ok">對位完成 ✓</b><div class="kv" style="margin-top:6px">' +
+      '<span>比例</span><span class="num">1 圖面單位 ＝ ' + (Math.round(r.s * 10000) / 10000) + ' mm</span>' +
+      '<span>量到的板寬</span><span><span class="num">' + f2(ms.W) + '</span> mm（PCB ' + f1(r.W) + '）</span>' +
+      (ms.L != null ? '<span>量到的板長</span><span><span class="num">' + f2(ms.L) + '</span> mm（PCB ' + f1(r.L) + '）</span>' : '<span>板長</span><span>用 PCB 長 ' + f1(r.L) + ' mm 推出 I/O 端</span>') +
+      (r.cornerInfo ? '<span>角度</span><span class="num">' + (r.cornerInfo.ang < 0.05 ? '直角 ✓' : '偏 ' + r.cornerInfo.ang.toFixed(2) + '°') + '</span>' : '') +
+      '<span>看的面</span><span>' + (r.side === 'filter' ? '濾波器側' : '散熱器側') + '</span></div>' +
+      (r.warns.length ? '<div class="warn-t" style="margin-top:6px">' + r.warns.map(esc).join('<br>') + '</div>' : '');
+  }
+  function renderCand() {
+    const c = S.cand, box = $('#cand');
+    if (!c) { box.hidden = true; return; }
+    const r = rowById(c.row); box.hidden = false;
+    box.innerHTML = c.loops.length === c.left
+      ? '找到另外 <b>' + c.loops.length + '</b> 個同外形（「' + esc(r.name) + '」剩 ' + c.left + ' 顆）。<div class="btn-row tight"><button type="button" class="btn sm primary" id="cand-ok">Enter 全部採用</button><button type="button" class="btn sm" id="cand-no">Esc 略過</button></div>'
+      : '同一張圖上有 <b>' + c.loops.length + '</b> 個同外形，比「' + esc(r.name) + '」剩下的 ' + c.left + ' 顆多 → 請自己點（虛線框是候選位置）。<div class="btn-row tight"><button type="button" class="btn sm" id="cand-no">隱藏</button></div>';
+  }
+  function rowSumHtml(r) {
+    const ps = picksOf(r.id).map(p => ({ h: (pickQ(p) || {}).h })).filter(q => Number.isFinite(q.h));
+    const s = Calib.rowSummary(ps);
+    if (!s) return Number.isFinite(r.curH) ? '5G RRU 目前高度 <span class="num">' + f1(r.curH) + '</span>' : (r.curH == null && S.proj ? '5G RRU 還沒有高度' : '');
+    let t = s.perInstance
+      ? '高度取最高 <span class="num">' + f1(s.height) + '</span> · <span class="warn-t">' + s.groups.map(g => f1(g.h) + ' ×' + g.n).join('｜') + '</span>'
+      : '高度 <span class="num">' + f1(s.height) + '</span>' + (ps.length > 1 ? '（' + ps.length + ' 顆同一排）' : '');
+    if (Number.isFinite(r.curH)) { const d = s.height - r.curH; t += ' · 5G RRU ' + f1(r.curH) + ' → <span class="num">' + sgn(d) + '</span>（' + sgnT(d * Calib.SLOPE) + ' °C）'; }
+    return t;
+  }
+  function renderRows() {
+    const host = $('#rows'), keep = $('#side').scrollTop;
+    const act = S.rows.filter(r => !r.skip), tot = act.reduce((a, r) => a + r.qty, 0), done = act.reduce((a, r) => a + Math.min(r.qty, picksOf(r.id).length), 0);
+    $('#pick-cnt').textContent = tot ? done + '／' + tot + ' 顆' : '';
+    if (!S.rows.length) { host.innerHTML = '<p class="hint">還沒有元件 → 到 ① 開專案檔或自己新增。</p>'; return; }
+    let h = '';
+    ['RF', 'Digital', 'PWR'].forEach(cat => {
+      const rs = S.rows.filter(r => r.cat === cat); if (!rs.length) return;
+      h += '<div class="cat-h" style="--cc:' + CAT[cat].c + '">' + cat + '</div>';
+      rs.forEach(r => {
+        const n = picksOf(r.id).length, sel = S.sel.row === r.id, nums = numbered(r.id);
+        h += '<div class="row' + (sel ? ' sel' : '') + (r.skip ? ' skip' : '') + '" style="--cc:' + CAT[cat].c + '">' +
+          '<button type="button" class="row-h" data-row="' + r.id + '"' + (r.skip ? ' disabled' : '') + '><span class="row-n" title="' + esc(r.name) + '">' + esc(r.name) + '</span>' +
+          '<span class="row-c' + (n >= r.qty ? ' full' : '') + '">' + (r.skip ? '略過' : n + '／' + r.qty) + '</span>' +
+          '<span class="row-s">' + (r.skip ? esc(r.skip) : rowSumHtml(r)) + '</span></button>';
+        if (sel && nums.length) h += '<ul class="inst">' + nums.map((p, i) => { const q = pickQ(p) || {}; return '<li data-pick="' + p.id + '" class="' + (S.sel.pick === p.id ? 'sel' : '') + '"><span>#' + (i + 1) + '</span><span>高 <span class="num">' + f1(q.h) + '</span> · 橫 <span class="num">' + f1(q.w) + '</span></span><span class="sl">' + p.slot + '</span><button type="button" class="x" data-del="' + p.id + '" aria-label="刪掉 #' + (i + 1) + '" title="刪掉這一顆（Delete）">×</button></li>'; }).join('') + '</ul>';
+        h += '</div>';
+      });
+    });
+    host.innerHTML = h; $('#side').scrollTop = keep;
+    // 元件在哪一面 vs 這張圖從哪一面看
+    const r = selRow(), sl = cur(), w = $('#side-warn');
+    if (r && r.side && sl.cal && sl.cal.side !== r.side) {
+      const other = SLOTS.map(k => S.slots[k]).find(o => o.cal && o.cal.side === r.side);
+      w.hidden = false; w.innerHTML = '「' + esc(r.name) + '」導熱方式是 ' + esc(r.bt) + ' → 本體在<b>' + (r.side === 'filter' ? '濾波器側' : '散熱器側') + '</b>；這張圖是從' + (sl.cal.side === 'filter' ? '濾波器側' : '散熱器側') + '看的。' + (other ? '它應該在 ' + other.id + ' 圖上。' : '確定在這張圖上嗎？');
+    } else w.hidden = true;
+  }
+  function renderAll() { renderSteps(); renderProj(); renderDxfInfo(); renderCal(); renderRows(); renderCand(); if (S.step === 5) renderResults(); redraw(); }
+
+  /* ─────────── 結果 ─────────── */
+  function resultRows() {
+    return rowOrder().filter(r => !r.skip).map(r => {
+      const ps = numbered(r.id).map(p => ({ p, q: pickQ(p) })).filter(x => x.q);
+      const s = Calib.rowSummary(ps.map(x => x.q));
+      return { r, ps, s };
+    });
+  }
+  function renderResults() {
+    const host = $('#results'), rs = resultRows(), any = rs.some(x => x.ps.length);
+    const head = '<h2>結果' + (S.proj ? ' · ' + esc(S.proj.name) : '') + '</h2><p class="sub">PCB ' + f1(L()) + ' × ' + f1(W()) + ' mm · 元件相對高度＝元件中心距 I/O 端板邊；橫向＝距左緣（從散熱器側看、I/O 端朝下時的左手邊）· 溫度約＝ΔH × 0.03 °C/mm</p>';
+    if (!any) { host.innerHTML = head + '<div class="empty-res">還沒有點任何元件 → 到 ④ 定位元件</div>'; return; }
+    let h = '<table class="rt"><thead><tr><th>元件</th><th>數量</th><th>已定位</th><th>元件相對高度<span class="u">寫入值（最高）mm</span></th><th>同一列的高度<span class="u">分群</span></th><th>橫向<span class="u">由左到右 mm</span></th><th>5G RRU 目前<span class="u">高度 mm</span></th><th>ΔH<span class="u">mm</span></th><th>溫度約<span class="u">°C</span></th></tr></thead><tbody>';
+    rs.forEach(({ r, ps, s }) => {
+      const d = s && Number.isFinite(r.curH) ? s.height - r.curH : null;
+      h += '<tr><td><span class="cat" style="background:' + CAT[r.cat].cl + '"></span>' + esc(r.name) + '</td><td class="n">' + r.qty + '</td><td class="n' + (ps.length < r.qty ? ' w' : '') + '">' + ps.length + '</td>' +
+        '<td class="n">' + (s ? f1(s.height) : '<span class="dim">—</span>') + '</td>' +
+        '<td class="grp">' + (s ? (s.perInstance ? '<span class="w">' + s.groups.map(g => f1(g.h) + ' ×' + g.n).join('｜') + '</span><br>3D 逐顆擺放；溫度以最高計（低的那群多算 ' + f1(s.overEst) + ' mm × 0.03 ＝ ' + (s.overEst * Calib.SLOPE).toFixed(2) + ' °C）' : '同一排') : '') + '</td>' +
+        '<td class="pos">' + ps.map(x => f1(x.q.w)).join('、') + '</td>' +
+        '<td class="n">' + (Number.isFinite(r.curH) ? f1(r.curH) : '<span class="dim">—</span>') + '</td>' +
+        '<td class="n">' + (d == null ? '' : sgn(d)) + '</td><td class="n">' + (d == null ? '' : sgnT(d * Calib.SLOPE)) + '</td></tr>';
+    });
+    h += '</tbody></table>';
+    host.innerHTML = head + h;
+  }
+  function tsv(sep) {
+    const rows = [['元件', '分類', '數量', '編號', '元件相對高度(mm)', '橫向(mm)', '這一列寫入的高度(mm)', '圖', '圖面X', '圖面Y', '方式']];
+    resultRows().forEach(({ r, ps, s }) => ps.forEach((x, i) => rows.push([r.name, r.cat, r.qty, i + 1, f2(x.q.h), f2(x.q.w), f2(s.height), x.p.slot, f2(x.p.p[0]), f2(x.p.p[1]), x.p.src === 'loop' ? '吸附外框' : x.p.src === 'box' ? '拖框' : '點選'])));
+    return rows.map(r => r.map(v => { v = String(v); return sep === ',' && /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(sep)).join('\n');
+  }
+  function resultJson() {
+    return {
+      tool: 'Key-Component-Positioning-Tool', version: window.APP_VERSION, at: new Date().toISOString(),
+      project: S.proj ? { name: S.proj.name, id: S.proj.id } : null, pcb: { L: L(), W: W() },
+      drawings: SLOTS.map(k => S.slots[k]).filter(sl => sl.prims).map(sl => ({ slot: sl.id, file: sl.file, side: sl.cfg.side, mode: sl.cfg.mode, edge: sl.cfg.mode === 'B' ? sl.cfg.edge : 'io', scale: sl.cal ? sl.cal.s : null, pts: sl.cfg.pts })),
+      rows: resultRows().filter(x => x.ps.length).map(({ r, ps, s }) => ({
+        _cid: r.cid, name: r.name, cat: r.cat, qty: r.qty, placed: ps.length,
+        'Height(mm)': +s.height.toFixed(2), perInstance: s.perInstance,
+        posW: ps.map(x => +x.q.w.toFixed(2)), posL: s.perInstance ? ps.map(x => +x.q.h.toFixed(2)) : null,
+        groups: s.groups.map(g => ({ h: +g.h.toFixed(2), n: g.n })), current: { 'Height(mm)': r.curH, posW: r.curW },
+      })),
+    };
+  }
+  function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
+  const baseName = () => 'KCP_' + (S.proj ? S.proj.name : '未命名').replace(/[\\/:*?"<>|]/g, '_') + '_' + new Date().toISOString().slice(0, 10);
+
+  /* ─────────── 滑鼠／鍵盤 ─────────── */
+  function evPt(e) { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+  cv.addEventListener('wheel', e => {
+    const sl = cur(); if (!sl.prims) return; e.preventDefault();
+    const [X, Y] = evPt(e), P = toD(sl.view, X, Y), f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
+    sl.view.k = Math.min(1e6, Math.max(1e-6, sl.view.k * f)); anchor(sl.view, P, X, Y); updateHover(X, Y); redraw();
+  }, { passive: false });
+  cv.addEventListener('pointerdown', e => {
+    const sl = cur(); if (!sl.prims) return; cv.focus(); cv.setPointerCapture(e.pointerId);
+    const [X, Y] = evPt(e), pan = e.button === 1 || e.button === 2 || S.space;
+    const mode = pan ? 'pan' : S.zoomBox ? 'zoom' : S.step === 4 ? 'place' : S.step === 3 ? 'cal' : 'pan';
+    S.drag = { mode, x0: X, y0: Y, x: X, y: Y, moved: false, tx: sl.view.tx, ty: sl.view.ty };
+  });
+  cv.addEventListener('pointermove', e => {
+    const sl = cur(), [X, Y] = evPt(e); S.mouse = [X, Y];
+    if (sl.prims) {
+      const P = toD(sl.view, X, Y), q = sl.cal ? Calib.toPcb(sl.cal, P) : null;
+      $('#st-xy').textContent = (q ? '高度 ' + f1(q.h) + ' · 橫向 ' + f1(q.w) + '　' : '') + '圖面 ' + f2(P[0]) + ', ' + f2(P[1]);
+    }
+    const d = S.drag;
+    if (d) {
+      d.x = X; d.y = Y; if (Math.hypot(X - d.x0, Y - d.y0) > 5) d.moved = true;
+      if (d.mode === 'pan' || (d.mode === 'cal' && d.moved)) { d.mode = 'pan'; sl.view.tx = d.tx + X - d.x0; sl.view.ty = d.ty + Y - d.y0; }
+      else if ((d.mode === 'zoom' || d.mode === 'place') && d.moved) d.box = true;
+      redraw(); return;
+    }
+    updateHover(X, Y);
+  });
+  cv.addEventListener('pointerup', e => {
+    const sl = cur(), d = S.drag; S.drag = null; if (!d || !sl.prims) return;
+    const [X, Y] = evPt(e);
+    if (d.mode === 'zoom' && d.box) {
+      const a = toD(sl.view, d.x0, d.y0), b = toD(sl.view, X, Y);
+      const v = sl.view, w = Math.abs(X - d.x0), h = Math.abs(Y - d.y0), mid = toD(v, (X + d.x0) / 2, (Y + d.y0) / 2);
+      if (w > 8 && h > 8) { v.k *= Math.min((cw - 40) / w, (chh - SAFE.t - SAFE.b) / h); anchor(v, mid, cw / 2, SAFE.t + (chh - SAFE.t - SAFE.b) / 2); }
+      void a; void b; S.zoomBox = false; $('#t-zoom').setAttribute('aria-pressed', 'false'); renderHint(); redraw(); return;
+    }
+    if (d.mode === 'cal' && !d.moved) {
+      if (!sl.cfg.side) { toast('先選「這張圖從哪一面看」', true); renderCal(); return; }
+      const P = toD(sl.view, X, Y), v = !S.alt && nearestVertex(sl, P[0], P[1], 12 / sl.view.k);
+      calClick(sl, v ? [v[0], v[1]] : P); return;
+    }
+    if (d.mode === 'place') {
+      if (d.box) {
+        const a = toD(sl.view, d.x0, d.y0), b = toD(sl.view, X, Y), c = toD(sl.view, d.x0, Y), e2 = toD(sl.view, X, d.y0);
+        const xs = [a[0], b[0], c[0], e2[0]], ys = [a[1], b[1], c[1], e2[1]];
+        placeAt(sl, [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2], 'box', { size: [Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)] });
+        return;
+      }
+      // 點到已經點過的記號 → 選它
+      const hit = S.picks.filter(p => p.slot === sl.id).find(p => { const s = toS(sl.view, p.p[0], p.p[1]); return Math.hypot(s[0] - X, s[1] - Y) < 9; });
+      if (hit) { S.sel.row = hit.row; S.sel.pick = hit.id; renderRows(); redraw(); return; }
+      const lp = !S.alt && S.hover;
+      if (lp) placeAt(sl, [lp.cx, lp.cy], 'loop', { size: [lp.w, lp.h], layer: lp.layer, loop: lp });
+      else placeAt(sl, toD(sl.view, X, Y), 'point');
+    }
+    redraw();
+  });
+  cv.addEventListener('pointerleave', () => { S.hover = null; $('#tag').hidden = true; redraw(); });
+  function updateHover(X, Y, keep) {
+    const sl = cur(), tag = $('#tag'), prevFirst = S.hoverList[0];
+    S.hover = null; S.snapV = null;
+    if (!sl.prims) { tag.hidden = true; return; }
+    const P = toD(sl.view, X, Y);
+    if (S.step === 3 && !S.alt) S.snapV = nearestVertex(sl, P[0], P[1], 12 / sl.view.k);
+    if (S.step === 4 && sl.cal && !S.alt) {
+      S.hoverList = loopsAt(sl, P[0], P[1]);
+      if (!keep && S.hoverList[0] !== prevFirst) S.hoverIdx = 0;          // 換了位置 → 從最小的外框開始
+      S.hoverIdx = Math.min(S.hoverIdx, Math.max(0, S.hoverList.length - 1));
+      S.hover = S.hoverList[S.hoverIdx] || null;
+    }
+    if (S.hover) {
+      const lp = S.hover, s = sl.cal.s, q = Calib.toPcb(sl.cal, [lp.cx, lp.cy]), r = selRow();
+      let cmp = '';
+      if (r && r.padL && r.padW) {
+        const a = [lp.w * s, lp.h * s].sort((x, y) => x - y), b = [r.padL, r.padW].sort((x, y) => x - y);
+        cmp = Math.abs(a[0] / b[0] - 1) < 0.15 && Math.abs(a[1] / b[1] - 1) < 0.15 ? ' · <span class="ok">跟 E-Pad 相符 ✓</span>' : ' · <span class="warn-t">E-Pad ' + f1(r.padL) + ' × ' + f1(r.padW) + '</span>';
+      }
+      tag.innerHTML = f1(lp.w * s) + ' × ' + f1(lp.h * s) + ' mm' + cmp + '<br>中心：高度 ' + f1(q.h) + ' · 橫向 ' + f1(q.w) + (S.hoverList.length > 1 ? ' · [ ] 換外框（' + (S.hoverIdx + 1) + '/' + S.hoverList.length + '）' : '');
+      tag.hidden = false;
+      const tw = tag.offsetWidth, th = tag.offsetHeight, sr = $('#stage').getBoundingClientRect();
+      tag.style.left = Math.min(X + 16, sr.width - tw - 8) + 'px'; tag.style.top = Math.max(50, Math.min(Y + 16, sr.height - th - 40)) + 'px';
+    } else tag.hidden = true;
+    redraw();
+  }
+  document.addEventListener('keydown', e => {
+    const tgt = e.target, typing = tgt && (/^(INPUT|SELECT|TEXTAREA)$/.test(tgt.tagName) || tgt.isContentEditable);
+    if (e.key === 'Alt') { S.alt = true; if (S.mouse) updateHover(...S.mouse); e.preventDefault(); return; }
+    if (typing) return;
+    const sl = cur();
+    if (e.key === ' ') { S.space = true; cv.style.cursor = 'grab'; e.preventDefault(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+    if (e.ctrlKey || e.metaKey) return;
+    const k = e.key;
+    if (k === 'Escape') { if (S.zoomBox) { S.zoomBox = false; $('#t-zoom').setAttribute('aria-pressed', 'false'); } else if (S.cand) { S.cand = null; renderCand(); } else S.sel.pick = null; renderHint(); redraw(); }
+    else if (k === 'f' || k === 'F') { if (sl.prims) { fitBox(sl, sl.ext); redraw(); } }
+    else if (k === 'z' || k === 'Z') toggleZoom();
+    else if (k === 'r' || k === 'R') rotate();
+    else if (k === '[' || k === ']') { if (S.hoverList.length > 1 && S.mouse) { S.hoverIdx = (S.hoverIdx + (k === ']' ? 1 : -1) + S.hoverList.length) % S.hoverList.length; updateHoverKeepIdx(); } }
+    else if (k === 'Enter' && S.step === 4) { if (!acceptCand()) nextRow(); e.preventDefault(); }
+    else if ((k === 'ArrowDown' || k === 'ArrowUp') && S.step === 4) { const rs = rowOrder().filter(r => !r.skip), i = rs.findIndex(r => r.id === S.sel.row), j = Math.max(0, Math.min(rs.length - 1, i + (k === 'ArrowDown' ? 1 : -1))); if (rs[j]) { S.sel = { row: rs[j].id, pick: null }; renderRows(); renderHint(); redraw(); } e.preventDefault(); }
+    else if ((k === 'Delete' || k === 'Backspace') && S.sel.pick) { delPick(S.sel.pick); e.preventDefault(); }
+  });
+  function updateHoverKeepIdx() { updateHover(S.mouse[0], S.mouse[1], true); }
+  /* Enter：跳到下一列還沒點滿的（目前這一列之後，繞一圈） */
+  function nextRow() {
+    const rs = rowOrder().filter(r => !r.skip), i0 = rs.findIndex(r => r.id === S.sel.row);
+    for (let k = 1; k <= rs.length; k++) { const r = rs[(i0 + k + rs.length) % rs.length]; if (picksOf(r.id).length < r.qty) { S.sel = { row: r.id, pick: null }; S.cand = null; renderRows(); renderCand(); renderHint(); redraw(); return; } }
+    toast('全部元件都點完了 ✓ 到 ⑤ 看結果');
+  }
+  document.addEventListener('keyup', e => {
+    if (e.key === ' ') { S.space = false; cv.style.cursor = ''; }
+    if (e.key === 'Alt') { S.alt = false; if (S.mouse) updateHover(...S.mouse); }
+  });
+  window.addEventListener('blur', () => { S.space = false; S.alt = false; });
+  function toggleZoom() { if (!cur().prims) return; S.zoomBox = !S.zoomBox; $('#t-zoom').setAttribute('aria-pressed', String(S.zoomBox)); renderHint(); }
+  function rotate() { const sl = cur(); if (!sl.prims) return; const v = sl.view, cx = cw / 2, cy = SAFE.t + (chh - SAFE.t - SAFE.b) / 2, P = toD(v, cx, cy); v.rot += Math.PI / 2; anchor(v, P, cx, cy); redraw(); }
+
+  /* ─────────── 綁定 ─────────── */
+  $$('.steps button').forEach(b => b.addEventListener('click', () => goStep(+b.dataset.step)));
+  $$('[data-go]').forEach(b => b.addEventListener('click', () => goStep(+b.dataset.go)));
+  $$('.slot-tabs button').forEach(b => b.addEventListener('click', () => { S.slot = b.dataset.slot; S.cand = null; S.hover = null; renderAll(); }));
+  $('#proj-file').addEventListener('change', e => { const f = e.target.files[0]; if (f) onProjFile(f); e.target.value = ''; });
+  $('#proj-sel').addEventListener('change', e => { const id = e.target.value; if (!id || !S.db) return; const p = S.db.projects[id]; if (!useProject(p, p.project_name || id, id)) e.target.value = ''; });
+  ['#pcb-L', '#pcb-W'].forEach(id => $(id).addEventListener('input', () => { recalAll(); renderSteps(); renderProj(); renderCal(); renderRows(); redraw(); }));
+  $('#add-btn').addEventListener('click', () => {
+    const name = $('#add-name').value.trim(), qty = parseInt($('#add-qty').value, 10);
+    $('#add-name').classList.toggle('bad', !name); $('#add-qty').classList.toggle('bad', !(qty > 0));
+    if (!name || !(qty > 0)) return;
+    S.rows.push({ id: 'r' + (S.seq++), name, qty, cat: $('#add-cat').value, cid: null, curH: null, curW: null, padL: null, padW: null, side: null, bt: '', skip: '', manual: true });
+    if (!S.proj) S.proj = { name: '自訂', id: null, src: '手動輸入' };
+    $('#add-name').value = ''; $('#add-qty').value = ''; $('#add-name').focus(); renderAll();
+  });
+  $('#add-name').addEventListener('keydown', e => { if (e.key === 'Enter') $('#add-qty').focus(); });
+  $('#add-qty').addEventListener('keydown', e => { if (e.key === 'Enter') $('#add-btn').click(); });
+  $('#dxf-file').addEventListener('change', e => { const f = e.target.files[0]; if (f) loadDrawing(f); e.target.value = ''; });
+  $('#layers').addEventListener('change', e => { const n = e.target.dataset.layer; if (n == null) return; cur().vis[n] = e.target.checked; S.hover = null; renderDxfInfo(); redraw(); });
+  $('#lay-all').addEventListener('click', () => { const sl = cur(); sl.layers.forEach(l => { sl.vis[l.name] = true; }); renderDxfInfo(); redraw(); });
+  $('#lay-def').addEventListener('click', () => { const sl = cur(); sl.layers.forEach(l => { sl.vis[l.name] = !l.defOff; }); renderDxfInfo(); redraw(); });
+  $$('input[name=side]').forEach(i => i.addEventListener('change', () => { const sl = cur(); sl.cfg.side = i.value; if (sl.cfg.pts.length >= 3) { solveSlot(sl); if (sl.cal) ioDown(sl); } renderAll(); }));
+  $$('input[name=mode]').forEach(i => i.addEventListener('change', () => { const sl = cur(); sl.cfg.mode = i.value; sl.cfg.pts = []; sl.cal = null; sl.calRes = null; renderAll(); }));
+  $('#edge-sel').addEventListener('change', e => { const sl = cur(); sl.cfg.edge = e.target.value; if (sl.cfg.pts.length >= 3) solveSlot(sl); renderAll(); });
+  $('#cal-reset').addEventListener('click', () => { const sl = cur(); sl.cfg.pts = []; sl.cal = null; sl.calRes = null; renderAll(); });
+  $('#side').addEventListener('click', e => {
+    const t = e.target.closest('button'); if (!t) return;
+    if (t.id === 'side-suggest') { const sl = cur(), o = S.slots[S.slot === 'TOP' ? 'BOTTOM' : 'TOP']; sl.cfg.side = o.cfg.side === 'filter' ? 'hsk' : 'filter'; if (sl.cfg.pts.length >= 3) solveSlot(sl); renderAll(); }
+    else if (t.id === 'cand-ok') acceptCand();
+    else if (t.id === 'cand-no') { S.cand = null; renderCand(); redraw(); }
+    else if (t.dataset.del) delPick(t.dataset.del);
+    else if (t.dataset.row) { S.sel = { row: t.dataset.row, pick: null }; S.cand = null; renderRows(); renderCand(); renderHint(); redraw(); }
+  });
+  $('#rows').addEventListener('click', e => { const li = e.target.closest('li[data-pick]'); if (li && !e.target.closest('button')) { S.sel.pick = li.dataset.pick; renderRows(); redraw(); } });
+  $('#t-fit').addEventListener('click', () => { const sl = cur(); if (sl.prims) { fitBox(sl, sl.ext); redraw(); } });
+  $('#t-pcb').addEventListener('click', () => { const sl = cur(); if (!sl.cal) return; const xs = sl.cal.corners.map(p => p[0]), ys = sl.cal.corners.map(p => p[1]); fitBox(sl, { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }, 0.08); redraw(); });
+  $('#t-zoom').addEventListener('click', toggleZoom);
+  $('#t-rot').addEventListener('click', rotate);
+  $('#t-up').addEventListener('click', () => ioDown(cur()));
+  $('#t-bg').addEventListener('click', () => { S.bg = S.bg === 'dark' ? 'light' : 'dark'; $('#stage').classList.toggle('light', S.bg === 'light'); try { localStorage.setItem('kcp.bg', S.bg); } catch (e) { /* 私密模式 */ } renderDxfInfo(); redraw(); });
+  $('#exp-copy').addEventListener('click', () => { const t = tsv('\t'); (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => toast('已複製，可以直接貼到 Excel'), () => { download(baseName() + '.tsv', t, 'text/tab-separated-values'); toast('瀏覽器不讓複製 → 改成下載 .tsv'); }); });
+  $('#exp-csv').addEventListener('click', () => download(baseName() + '.csv', '﻿' + tsv(','), 'text/csv'));
+  $('#exp-json').addEventListener('click', () => download(baseName() + '.json', JSON.stringify(resultJson(), null, 2), 'application/json'));
+  // 拖放
+  const stage = $('#stage');
+  stage.addEventListener('dragover', e => { e.preventDefault(); $('#drop').hidden = false; $('#drop').classList.add('on'); });
+  stage.addEventListener('dragleave', e => { if (e.target === stage || !stage.contains(e.relatedTarget)) { $('#drop').classList.remove('on'); $('#drop').hidden = !!cur().prims; } });
+  stage.addEventListener('drop', e => {
+    e.preventDefault(); $('#drop').classList.remove('on'); $('#drop').hidden = !!cur().prims;
+    const f = e.dataTransfer.files[0]; if (!f) return;
+    if (/\.json$/i.test(f.name)) onProjFile(f); else loadDrawing(f);
+  });
+  new ResizeObserver(() => { sizeCanvas(); const sl = cur(); if (sl.prims && !sl.fitted) { fitBox(sl, sl.ext); sl.fitted = true; } redraw(); }).observe(stage);
+  window.addEventListener('beforeunload', e => { if (S.picks.length) { e.preventDefault(); e.returnValue = ''; } });
+
+  /* ─────────── 提示、版本 ─────────── */
+  let toastT = 0;
+  function toast(msg, bad) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (bad ? ' bad' : ''); t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, bad ? 6000 : 3200); }
+  function hideToast() { $('#toast').hidden = true; }
+  (function versionCheck() {
+    const v = String(window.APP_VERSION || ''), badge = $('#ver');
+    if (v.includes('__APP_' + 'VERSION__')) { badge.textContent = '本機'; return; }      // 拆字串：CI 的 sed 不會換掉這個守衛
+    badge.textContent = 'v' + v.split('-')[0]; badge.title = '版本 ' + v;
+    const check = () => {
+      const ac = new AbortController(), to = setTimeout(() => ac.abort(), 8000);
+      fetch('version.json', { cache: 'no-store', signal: ac.signal }).then(r => r.ok ? r.json() : null).then(j => {
+        clearTimeout(to); if (j && j.version && j.version !== v) $('#update-banner').hidden = false;
+      }).catch(() => clearTimeout(to));
+    };
+    setTimeout(check, 4000); setInterval(check, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+  })();
+  try { if (localStorage.getItem('kcp.bg') === 'light') { S.bg = 'light'; $('#stage').classList.add('light'); } } catch (e) { /* 私密模式 */ }
+
+  // 測試與除錯用（headless 測試讀狀態）
+  window.KCP = { S, toS: (x, y) => toS(cur().view, x, y), toD: (X, Y) => toD(cur().view, X, Y), goStep, loadDrawing, useProject, resultJson, numbered, pickQ };
+  sizeCanvas(); goStep(1);
+})();

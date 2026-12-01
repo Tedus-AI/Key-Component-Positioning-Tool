@@ -1,0 +1,57 @@
+name: Deploy to GitHub Pages
+
+# 每次 push（main 或目前的預設分支）都跑單元測試、戳一個新版本號、部署。
+# ⚠ 只部署程式檔（_site 白名單）：repo 是公開的，範例圖面、資料檔絕不可以放上網站。
+on:
+  push:
+    branches: [main, claude/awesome-mccarthy-toahlz]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unit tests (calibration math)
+        run: node tests/calib.unit.test.js
+
+      - name: Compute version
+        id: ver
+        run: echo "value=$(TZ='Asia/Taipei' date +%Y.%m.%d.%H%M)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build site (whitelist only)
+        run: |
+          set -e
+          VER='${{ steps.ver.outputs.value }}'
+          mkdir -p _site
+          cp index.html style.css app.js dxf.js calib.js _site/
+          sed -i "s/__APP_VERSION__/${VER}/g" _site/index.html
+          printf '{ "version": "%s" }\n' "$VER" > _site/version.json
+          ! grep -q "__APP_VERSION__" _site/index.html _site/version.json
+          echo "Deploying version $VER:"; ls -la _site
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
