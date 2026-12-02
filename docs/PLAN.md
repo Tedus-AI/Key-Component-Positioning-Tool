@@ -1,6 +1,6 @@
 # 關鍵元件定位工具（Key Component Positioning Tool）規劃書
 
-> 狀態（2026-12-01）：**雛形已上線**（DXF、五步流程、對位方式 A／B、吸附外框、同外形、結果匯出；不連資料庫、不寫回）。第 10 節是決策紀錄。
+> 狀態（2026-12-02）：**已外掛進 5G RRU**（「📐 機構圖定位」分頁，程式碼在 5G RRU repo 的 `kcp/`，第 12 節）；這個 repo 的線上版是雛形。第 10 節是決策紀錄。
 > 被連結的工具：5G-RRU-Quick-Volume-Evaluation-Tool（以下稱 5G RRU）。文中 `檔案:行號` 都指 5G RRU 的程式碼。
 
 ## 0. 目標
@@ -510,4 +510,9 @@ tests/   .github/workflows/deploy-pages.yml   CLAUDE.md   docs/PLAN.md
 - `compMerge.js` 兩邊逐字相同 → 若要把 `Height(mm)` 與 `_hgt_src` 綁成一組（6-2），**兩邊要同時改**；
   這個 session 只能唯讀 AI-Thermal（申請寫入被自動權限檢查擋下），改 AI-Thermal 時需要使用者開放權限或另開 AI-Thermal 的 session。
 - AI-Thermal 的 CLAUDE.md schema 表也要記上 `kcp_layouts` 與 `layout3d.posL`（共用資料庫規則 4）。
+
+### 12.4 實作狀態（2026-12-02）
+- 5G RRU 分支 `claude/awesome-mccarthy-toahlz`：`kcp/`（`dxf.js`、`calib.js`、`kcp.js`、`kcp.css`）＋ `index.html` 銜接、`viewer3d.js` 讀 `posL`、
+  `graphDb.js`／`dbAdapter.js` 的 `uploadFile`／`downloadFile`；測試 `tests/kcp.test.js`（36 項）、`tests/kcp-calib.unit.test.js`。
+- 還沒做：`compMerge.js` 的 `GROUPS` 綁 `Height(mm)`＋`_hgt_src`（兩個 repo 一起改）、AI-Thermal 的 CLAUDE.md schema 表、PDF、DWG。
 

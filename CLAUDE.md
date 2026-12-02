@@ -3,7 +3,12 @@
 讀機構的 PCB 2D 圖（DXF；PDF、DWG 第二階段），對位後點出元件位置，換算成 5G RRU 的「元件相對高度」與 3D「橫向位置」。
 完整規劃與使用者的決定都在 `docs/PLAN.md`（第 10 節＝決策紀錄）。被連結的工具：`Tedus-AI/5G-RRU-Quick-Volume-Evaluation-Tool`。
 
-## 目前狀態：雛形
+## ⚠️ 程式碼已經搬進 5G RRU（2026-12-02，使用者決定「外掛」）
+- **正式版在 `Tedus-AI/5G-RRU-Quick-Volume-Evaluation-Tool` 的 `kcp/`**（`dxf.js`、`calib.js`、`kcp.js`、`kcp.css`），是 5G RRU 的「📐 機構圖定位」分頁；
+  說明在 5G RRU 的 CLAUDE.md「📐 機構圖定位」一節。**之後改功能一律改 5G RRU 那邊**。
+- 這個 repo 留著：規劃書（`docs/PLAN.md`，決策紀錄）＋獨立雛形（線上版照舊部署，當測試用）。`dxf.js`、`calib.js` 跟 5G RRU `kcp/` 的同名檔在搬家當下逐字相同，之後不再同步。
+
+## 雛形（獨立版）的狀態
 - 只讀檔：**不連資料庫、不寫回 5G RRU**。元件清單從 5G RRU「💾 匯出專案」的 .json 或 thermal_db.json 備份讀，結果可複製／CSV／JSON。
 - 寫回共用資料庫（`thermal_db.json`）是下一階段；寫的時候一律遵守 5G RRU repo CLAUDE.md 的「共用資料庫寫入規則」
   （`updateDoc` 不用 `setDoc`、`version` 遞增、編輯鎖：同帳號持鎖時寫完不可 `releaseLock`），見 PLAN 第 5、6 節。

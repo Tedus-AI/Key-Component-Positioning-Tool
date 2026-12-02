@@ -4,4 +4,5 @@
 
 - 線上版：https://tedus-ai.github.io/Key-Component-Positioning-Tool/
 - 規劃書：[docs/PLAN.md](docs/PLAN.md)
-- 目前是**雛形**：只讀檔，不連資料庫、不寫回 5G RRU；結果可以複製到 Excel 或下載 CSV／JSON。圖面只在瀏覽器裡讀，不會上傳。
+- **正式版已經做進 5G RRU**（「📐 機構圖定位」分頁，程式碼在 5G RRU repo 的 `kcp/`）：套用位置、存檔、圖面存 SharePoint 都在那邊。
+- 這裡的線上版是當初的**雛形**：只讀檔，不連資料庫、不寫回 5G RRU；留著當測試用。
