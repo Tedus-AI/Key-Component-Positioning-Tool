@@ -440,7 +440,9 @@ tests/   .github/workflows/deploy-pages.yml   CLAUDE.md   docs/PLAN.md
 | 11 | 板子四角有螺絲孔閃避，角上沒有線可以點（使用者 2026-12-02 回報） | **新增「點 PCB 外框」對位（預設）**：點板框 → 外接矩形 → 點 I/O 端那條邊；「點三個角」加上**虛擬角**（兩條板邊延伸的交點） | 2.2、CLAUDE.md |
 | 12 | 圖層看不懂（使用者不是 Layout） | 圖層名稱翻成**白話**並分組（板框／元件外框／機構／細節／輔助）、預設關掉線很多的；**游標移到圖層上只亮那一層** | 第 3、4 節、CLAUDE.md |
 | 13 | 「只看得到一條板邊」對位方式 | **移除**（使用者 2026-12-02：沒什麼用）。2.3 的 B 備案不再提供 | CLAUDE.md |
-| 14 | 正式版的資料怎麼存（圖面、工作紀錄、結果） | **建議見第 11 節，待確認** | 第 11 節 |
+| 14 | 正式版的資料怎麼存（圖面、工作紀錄、結果） | **同意第 11 節的建議**（使用者 2026-12-02） | 第 11 節 |
+| 15 | 獨立工具，還是做進 5G RRU？ | **外掛進 5G RRU**：程式碼分開（獨立檔案、獨立測試），在 5G RRU 多一個分頁，做法同 3D 模擬視圖（`viewer3d.js`） | 第 12 節 |
+| 16 | 圖面檔怎麼存比較小 | **建議 gzip 壓縮原始檔**（範例 3,286 KB → 314 KB，完全不失真），待使用者確認 | 第 12 節 |
 
 ---
 
@@ -481,4 +483,31 @@ tests/   .github/workflows/deploy-pages.yml   CLAUDE.md   docs/PLAN.md
 - SharePoint 帳號對 Thermal-Spec-DB 網站的資料夾有寫入權限（AI-Thermal 上傳規格書用的是同一個網站，應該有）。
 - AI-Thermal 不在這個開發 session 能改的範圍：新的頂層 collection 要記進 AI-Thermal 的 CLAUDE.md schema 表（共用資料庫規則 4）；
   它應該會原樣保留不認識的頂層 collection（整檔讀寫，跟 5G RRU 同一套 graphDb），但正式上線前要實際驗證一次。
+
+---
+
+## 12. 外掛進 5G RRU（使用者決定，2026-12-02）
+
+### 12.1 做法：跟 3D 模擬視圖同一套
+- 5G RRU 多一個分頁「📐 機構圖定位」。本工具的程式碼放在獨立檔案（`kcp.js` 畫面模組＋`dxf.js`＋`calib.js`），**打開這一頁才載入**，
+  不影響沒用到的人；樣式限定在自己的容器裡、id 一律加前綴（同 `viewer3d.js` 的 `.r3d`／`r3d-`）。
+- 5G RRU 把目前專案的資料（元件、PCB 尺寸、`layout3d`、本工具的工作紀錄）交給模組；模組改好的位置交回 5G RRU，
+  **用 5G RRU 原本的「💾 儲存專案」寫回**（編輯鎖、三方合併、離線資料庫都現成）。
+- 因此第 5、6 節裡「第三個工具寫共用資料庫」的問題都不存在了：不必複製資料庫程式、不會有同帳號編輯鎖的陷阱、
+  不會被 5G RRU 開著的舊畫面蓋掉（6-1）。仍然要做的 5G RRU 修改：3D 讀逐顆位置 `posL`、有 `posL` 的列高度格鎖定＋✂、來源標記（6-2、6-4）。
+- 進這一頁時自動收合參數控制台（同 3D 頁的 `sbAutoFor3d`），畫布才夠大。
+- 本工具原本獨立的網站：功能搬完後停用（或留作測試）。
+
+### 12.2 圖面檔：gzip 壓縮後存 SharePoint（建議，待確認）
+- 上傳前在瀏覽器壓縮（瀏覽器內建 `CompressionStream('gzip')`，不需要第三方套件），重開時自動下載＋解壓縮，使用者完全不用碰壓縮檔。
+- 實測（範例 DXF）：3,286 KB → **314 KB**；在瀏覽器解壓縮 **0.02 秒**、讀圖 0.15 秒。解壓縮後跟原檔逐位元相同。
+- 路徑照 AI-Thermal 規格書的做法（AI-Thermal `graphDb.js` 的 `uploadSpec`：`ToolDatabase/SPEC/<專案>/…`，Graph API 直接 PUT）：
+  `ToolDatabase/KCP/<專案 id>/<上傳時間>__<原檔名>.dxf.gz`。5G RRU 的 `graphDb.js` 目前沒有上傳檔案的函式 → 照抄這一段。
+- 畫面上給「下載原始 DXF」（自動解壓縮）；直接在 SharePoint 點 `.gz` 檔，AutoCAD 打不開（要先用 7-Zip 解）。
+
+### 12.3 AI-Thermal 端（已用唯讀方式查證，2026-12-02）
+- AI-Thermal 存檔是整份 `dbCache` 寫回（`graphDb.js` 第 332 行）→ **會原樣保留新的頂層 collection `kcp_layouts`**。
+- `compMerge.js` 兩邊逐字相同 → 若要把 `Height(mm)` 與 `_hgt_src` 綁成一組（6-2），**兩邊要同時改**；
+  這個 session 只能唯讀 AI-Thermal（申請寫入被自動權限檢查擋下），改 AI-Thermal 時需要使用者開放權限或另開 AI-Thermal 的 session。
+- AI-Thermal 的 CLAUDE.md schema 表也要記上 `kcp_layouts` 與 `layout3d.posL`（共用資料庫規則 4）。
 
