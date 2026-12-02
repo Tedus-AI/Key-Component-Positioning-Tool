@@ -11,7 +11,7 @@
  *   cfg.L, cfg.W   PCB 長（I/O 端到遠端）、寬（mm）—— 必填
  *   cfg.unit   每一個圖面單位是幾 mm（DXF：1）；null ＝ 比例未知 → 由 PCB 寬推比例
  *   cfg.mode   'A'：pts = [A, B, C]  A、B＝I/O 端板邊的兩個角，C＝遠端任一個角
- *              'B'：pts = [A, B, Q]  A、B＝某一條板邊的兩個角（cfg.edge：'io' | 'far'），Q＝板子內側任一點
+ *              （畫面的「點 PCB 外框」也是走這裡：外接矩形推出三個角；「只看得到一條板邊」使用者決定移除，2026-12-02）
  */
 (function (root) {
   'use strict';
@@ -71,22 +71,13 @@
       cornerInfo = { ang };
       if (ang > 1) warns.push('第三個角不在 I/O 端兩角的正對面（偏 ' + ang.toFixed(1) + '°）：請確認點的是 PCB 的角');
       ioA = A; ioB = B;
-    } else if (cfg.mode === 'B') {
-      if (cfg.edge === 'io') { n = nIn; ioA = A; ioB = B; }
-      else if (cfg.edge === 'far') {
-        n = [-nIn[0], -nIn[1]];                    // 遠端板邊 → 高度方向＝往外；I/O 端在板內側 L 的地方
-        const shift = mulv(nIn, cfg.L / s);
-        ioA = add(A, shift); ioB = add(B, shift);
-        const depth = dot(sub(X, A), nIn) * s;
-        if (depth > cfg.L * (1 + TOL_WARN)) warns.push('「板子內側」那一點離遠端板邊 ' + fmt(depth) + ' mm，超過 PCB 長 ' + fmt(cfg.L) + ' mm');
-      } else return fail('請選這兩個角在哪一條板邊');
     } else return fail('未知的對位方式');
 
     // 橫向的正方向：從散熱器側看、高度朝上時，往右＝橫向增加（n 順時針轉 90°）；從濾波器側看相反
     let z = [n[1], -n[0]];
     if (cfg.side === 'filter') z = [-z[0], -z[1]];
     const O = dot(sub(ioB, ioA), z) < 0 ? ioB : ioA;  // I/O 端兩角中，橫向較小的那個＝(高度 0, 橫向 0)
-    const res = { ok: true, warns, O, n, z, s, u, mode: cfg.mode, edge: cfg.edge || 'io', side: cfg.side, L: cfg.L, W: cfg.W,
+    const res = { ok: true, warns, O, n, z, s, u, mode: cfg.mode, side: cfg.side, L: cfg.L, W: cfg.W,
       measured: { W: wMeas, L: lMeas }, cornerInfo, unitKnown: cfg.unit > 0 };
     res.corners = [toDrawing(res, 0, 0), toDrawing(res, 0, cfg.W), toDrawing(res, cfg.L, cfg.W), toDrawing(res, cfg.L, 0)];
     return res;

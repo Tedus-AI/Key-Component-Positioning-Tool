@@ -25,7 +25,7 @@
   function newSlot(id) {
     return { id, file: '', dxf: null, prims: null, ext: null, layers: [], vis: {}, groups: [], points: [], texts: [], loops: [], lgrid: null,
       verts: null, vgrid: null, _vl: null, pgrid: null, sgrid: null, segs: null, comp: null, outlines: null, view: { k: 1, rot: 0, tx: 0, ty: 0 }, fitted: false, unit: 1, unitNote: '', dims: [],
-      cfg: { side: '', mode: 'O', edge: 'far', pts: [], oc: null }, cal: null };
+      cfg: { side: '', mode: 'O', pts: [], oc: null }, cal: null };
   }
   const cur = () => S.slots[S.slot];
   const L = () => parseFloat($('#pcb-L').value), W = () => parseFloat($('#pcb-W').value);
@@ -338,14 +338,12 @@
   function calSteps(sl) {
     const c = sl.cfg;
     if (c.mode === 'O') return ['點一下 PCB 外框（板框線上任一處）', '點一下 I/O 端那一條邊（靠近那條邊點）'];
-    if (c.mode === 'A') return ['I/O 端板邊的一個角', 'I/O 端板邊的另一個角', '遠端（對面）任一個角'];
-    const e = c.edge === 'far' ? '遠端板邊' : 'I/O 端板邊';
-    return [e + '的一個角', e + '的另一個角', '板子內側任一點（例如任何一個元件）'];
+    return ['I/O 端板邊的一個角', 'I/O 端板邊的另一個角', '遠端（對面）任一個角'];
   }
   function solveSlot(sl) {
     const c = sl.cfg;
     if (!sl.prims) { sl.cal = null; sl.calRes = null; return; }
-    const r = Calib.solve({ mode: c.mode === 'O' ? 'A' : c.mode, edge: c.edge, side: c.side, L: L(), W: W(), unit: sl.unit, pts: c.pts });   // 外框模式＝由外接矩形推出三個角
+    const r = Calib.solve({ mode: 'A', side: c.side, L: L(), W: W(), unit: sl.unit, pts: c.pts });   // 外框模式＝由外接矩形推出三個角
     sl.calRes = r; sl.cal = r.ok ? r : null;
   }
   /* 對位已完成（而且成功）→ 不再接受點選（避免不小心點到就重來）；要重來按「重新點」 */
@@ -583,7 +581,6 @@
     const sl = cur(), c = sl.cfg;
     $$('input[name=side]').forEach(i => { i.checked = i.value === c.side; });
     $$('input[name=mode]').forEach(i => { i.checked = i.value === c.mode; });
-    $('#edge-field').hidden = c.mode !== 'B'; $('#edge-sel').value = c.edge;
     const other = S.slots[S.slot === 'TOP' ? 'BOTTOM' : 'TOP'];
     $('#side-hint').innerHTML = !c.side && other.cfg.side
       ? '另一張圖選的是「' + (other.cfg.side === 'filter' ? '濾波器側' : '散熱器側') + '」。TOP／BOTTOM 一般是從相反的兩面看 → <button type="button" class="btn sm" id="side-suggest">用「' + (other.cfg.side === 'filter' ? '散熱器側' : '濾波器側') + '」</button>'
@@ -695,7 +692,7 @@
     return {
       tool: 'Key-Component-Positioning-Tool', version: window.APP_VERSION, at: new Date().toISOString(),
       project: S.proj ? { name: S.proj.name, id: S.proj.id } : null, pcb: { L: L(), W: W() },
-      drawings: SLOTS.map(k => S.slots[k]).filter(sl => sl.prims).map(sl => ({ slot: sl.id, file: sl.file, side: sl.cfg.side, mode: sl.cfg.mode, edge: sl.cfg.mode === 'B' ? sl.cfg.edge : 'io', scale: sl.cal ? sl.cal.s : null, pts: sl.cfg.pts })),
+      drawings: SLOTS.map(k => S.slots[k]).filter(sl => sl.prims).map(sl => ({ slot: sl.id, file: sl.file, side: sl.cfg.side, mode: sl.cfg.mode === 'O' ? 'outline' : 'corners', scale: sl.cal ? sl.cal.s : null, pts: sl.cfg.pts })),
       rows: resultRows().filter(x => x.ps.length).map(({ r, ps, s }) => ({
         _cid: r.cid, name: r.name, cat: r.cat, qty: r.qty, placed: ps.length,
         'Height(mm)': +s.height.toFixed(2), perInstance: s.perInstance,
@@ -885,7 +882,6 @@
   $('#layers').addEventListener('focusout', () => soloSet(null));
   $$('input[name=side]').forEach(i => i.addEventListener('change', () => { const sl = cur(); sl.cfg.side = i.value; if (sl.cfg.pts.length >= 3) { solveSlot(sl); if (sl.cal) ioDown(sl); } renderAll(); }));
   $$('input[name=mode]').forEach(i => i.addEventListener('change', () => { const sl = cur(); sl.cfg.mode = i.value; sl.cfg.pts = []; sl.cfg.oc = null; sl.cal = null; sl.calRes = null; renderAll(); }));
-  $('#edge-sel').addEventListener('change', e => { const sl = cur(); sl.cfg.edge = e.target.value; if (sl.cfg.pts.length >= 3) solveSlot(sl); renderAll(); });
   $('#cal-reset').addEventListener('click', () => { const sl = cur(); sl.cfg.pts = []; sl.cfg.oc = null; sl.cal = null; sl.calRes = null; renderAll(); });
   $('#side').addEventListener('click', e => {
     const t = e.target.closest('button'); if (!t) return;

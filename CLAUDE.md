@@ -21,7 +21,7 @@
   （`DXF.components`、`Calib.orientedBox`／`edgeAngle`／`nearestEdge`／`rectPts`）
 - **點三個角**：角被缺口吃掉時，在角原本的位置點 → 吸附到**虛擬角**（兩條長直線延伸的交點；`DXF.virtualCorner`，夾角 > 58°、
   兩條線的端點都在交點 40 mm 內）。虛擬角優先於端點吸附。
-- **只看得到一條板邊**：圖上只畫了部分板子（範例 DXF 的 PA 區）。
+- ~~只看得到一條板邊~~：**使用者決定移除**（2026-12-02：沒什麼用；正式圖面都有完整外框）。`Calib.solve` 只剩三個角（外框模式也走它）。
 - 對位完成後點畫面**不會重來**（避免誤點），要按「重新點」；對位失敗時點了就重來。
 
 ## 圖層（使用者不是 Layout → 一律白話）
@@ -35,8 +35,8 @@
 | `index.html`／`style.css`／`app.js` | 畫面（五步：元件來源 → 圖面 → 對位 → 定位 → 結果） |
 | `dxf.js` | 自己寫的 ASCII DXF 讀取器（不用第三方套件）：解析、圖塊展開、把散的 LINE／ARC 接成封閉外框、同外形比對、標註驗證 |
 | `calib.js` | 對位數學（純函式） |
-| `tests/calib.unit.test.js` | 對位數學：4 種旋轉＋斜角 × 鏡像 × 點擊順序 × 兩種對位方式（`node tests/calib.unit.test.js`；CI 每次部署前跑） |
-| `tests/ui.test.js` | headless 走完整流程（需要 repo 根目錄的範例 DXF，沒有就跳過；`SHOTS=<資料夾>` 存截圖） |
+| `tests/calib.unit.test.js` | 對位數學：4 種旋轉＋斜角 × 鏡像 × 點擊順序、缺角外框（`node tests/calib.unit.test.js`；CI 每次部署前跑） |
+| `tests/ui.test.js` | headless 走完整流程，17 吋筆電與 24 吋兩種寬度（合成 DXF；`SHOTS=<資料夾>` 存截圖） |
 | `tests/ui-outline.test.js` | 圖層白話與分組、點 PCB 外框對位、虛擬角（用合成 DXF，不需要公司圖面） |
 | `tests/fixtures/make-notched-board.js` | 產生 `notched-board.dxf`：四角有螺絲孔閃避的 250 × 350 板子（合成資料，可以公開） |
 

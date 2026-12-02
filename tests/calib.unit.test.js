@@ -34,15 +34,6 @@ for (const view of ['hsk', 'filter'])
           const ra = C.solve({ mode: 'A', side: view, L, W, unit: unitMm, pts: [A, B, Cc] });
           ok(ra.ok, `A ${view} rot=${rot} k=${k} swap=${swap} far=${far}: ${ra.err}`);
           if (ra.ok) parts.forEach(([h, w]) => { const q = C.toPcb(ra, D(h, w)); ok(near(q.h, h) && near(q.w, w), `A map ${view} rot=${rot} k=${k} swap=${swap}: (${h},${w}) → (${q.h.toFixed(3)},${q.w.toFixed(3)})`); });
-          // 模式 B：遠端板邊兩角＋板內任一點
-          let F1 = D(L, 0), F2 = D(L, W); if (swap) [F1, F2] = [F2, F1];
-          const rb = C.solve({ mode: 'B', edge: 'far', side: view, L, W, unit: unitMm, pts: [F1, F2, D(L - 40, 100)] });
-          ok(rb.ok, `B far ${view} rot=${rot}: ${rb.err}`);
-          if (rb.ok) parts.forEach(([h, w]) => { const q = C.toPcb(rb, D(h, w)); ok(near(q.h, h) && near(q.w, w), `B far map ${view} rot=${rot} k=${k} swap=${swap}: (${h},${w}) → (${q.h.toFixed(3)},${q.w.toFixed(3)})`); });
-          // 模式 B：I/O 端板邊
-          const rc = C.solve({ mode: 'B', edge: 'io', side: view, L, W, unit: unitMm, pts: [A, B, D(30, 60)] });
-          ok(rc.ok, `B io ${view}: ${rc.err}`);
-          if (rc.ok) parts.forEach(([h, w]) => { const q = C.toPcb(rc, D(h, w)); ok(near(q.h, h) && near(q.w, w), `B io map ${view} rot=${rot}`); });
           cases++;
         }
 
@@ -53,6 +44,7 @@ for (const view of ['hsk', 'filter'])
   const q = C.toPcb(r, D(100, 30));
   ok(near(q.h, 100) && near(q.w, W - 30), 'wrong side mirrors lateral only');
 }
+ok(!C.solve({ mode: 'B', side: 'hsk', L, W, unit: 1, pts: [[0, 0], [250, 0], [0, 350]] }).ok, 'edge-only mode removed (2026-12-02)');
 /* 檢查與擋下 */
 {
   const D = drawFn('hsk', 0, 1, [0, 0]);
