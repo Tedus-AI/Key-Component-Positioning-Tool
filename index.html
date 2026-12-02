@@ -81,7 +81,7 @@
         <button type="button" class="btn sm" id="lay-def">回到預設</button>
       </div>
       <ul class="layers" id="layers"></ul>
-      <p class="hint">焊盤、防焊這類線很多的圖層預設關掉。一個檔案裡有好幾個視圖時，按 <kbd>Z</kbd> 框選要用的那一個。</p>
+      <p class="hint">游標移到圖層上，畫面上只亮那一層，看得出它是什麼。定位元件主要看<b>板框</b>和<b>元件外框</b>（絲印）；焊盤、防焊線很多，預設關掉。一個檔案裡有好幾個視圖時，按 <kbd>Z</kbd> 框選要用的那一個。</p>
       <div class="next"><button type="button" class="btn primary" data-go="3">下一步：對位 →</button></div>
     </section>
 
@@ -97,8 +97,9 @@
 
       <h3>對位方式</h3>
       <div class="seg" role="radiogroup" aria-label="對位方式">
-        <label><input type="radio" name="mode" value="A" checked><span>看得到整塊板子：點三個角</span></label>
-        <label><input type="radio" name="mode" value="B"><span>只看得到一條板邊</span></label>
+        <label><input type="radio" name="mode" value="O" checked><span><b>點 PCB 外框</b>（推薦）：點一下板框、再點 I/O 端那條邊。角有螺絲孔閃避、圓角都可以</span></label>
+        <label><input type="radio" name="mode" value="A"><span><b>點三個角</b>：角被缺口吃掉時，在角原本的位置點，會吸附到兩條板邊延伸的交點</span></label>
+        <label><input type="radio" name="mode" value="B"><span><b>只看得到一條板邊</b>：圖上只畫了部分板子時用</span></label>
       </div>
       <div class="field" id="edge-field" hidden>
         <label for="edge-sel">那兩個角在哪一條板邊</label>

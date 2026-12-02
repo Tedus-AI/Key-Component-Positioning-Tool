@@ -128,7 +128,37 @@
   const fmt = v => (Math.round(v * 10) / 10).toFixed(1);
   const pct = r => (r >= 0 ? '+' : '') + (r * 100).toFixed(1) + '%';
 
-  const api = { solve, toPcb, toDrawing, inside, rowSummary, numberPicks, SPREAD_MM, SLOPE: 0.03 };
+  /* ── 點 PCB 外框對位（板子角有螺絲孔閃避、圓角時用）──
+     外框上的所有點 → 依板邊方向（angle）的外接矩形；四個角依序繞一圈 */
+  function orientedBox(points, angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of points) { const u = c * x + s * y, v = -s * x + c * y; if (u < x0) x0 = u; if (u > x1) x1 = u; if (v < y0) y0 = v; if (v > y1) y1 = v; }
+    const back = (u, v) => [c * u - s * v, s * u + c * v];
+    return { corners: [back(x0, y0), back(x1, y0), back(x1, y1), back(x0, y1)], w: x1 - x0, h: y1 - y0 };
+  }
+  /* 板邊方向：最長的直線段（取 0～90°）；矩形的邊一定跟它平行或垂直 */
+  function edgeAngle(segs) {
+    let best = null, bl = -1;
+    for (const q of segs) { const l = Math.hypot(q[2] - q[0], q[3] - q[1]); if (l > bl) { bl = l; best = q; } }
+    if (!best) return 0;
+    let a = Math.atan2(best[3] - best[1], best[2] - best[0]) % (Math.PI / 2); if (a < 0) a += Math.PI / 2;
+    return a;
+  }
+  /* 矩形哪一條邊離 P 最近（第 i 條＝corners[i] → corners[i+1]） */
+  function nearestEdge(corners, P) {
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const a = corners[i], b = corners[(i + 1) % 4], dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+      const t = Math.max(0, Math.min(1, ((P[0] - a[0]) * dx + (P[1] - a[1]) * dy) / l2)), d = Math.hypot(P[0] - a[0] - t * dx, P[1] - a[1] - t * dy);
+      if (d < bd) { bd = d; bi = i; }
+    }
+    return bi;
+  }
+  /* 第 i 條邊是 I/O 端 → 三點對位要的 [A, B, C]（A、B＝I/O 端兩角，C＝對面的角） */
+  function rectPts(corners, i) { return [corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4]]; }
+
+  const api = { solve, toPcb, toDrawing, inside, rowSummary, numberPicks, orientedBox, edgeAngle, nearestEdge, rectPts, SPREAD_MM, SLOPE: 0.03 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Calib = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -81,5 +81,22 @@ for (const view of ['hsk', 'filter'])
   const nums = C.numberPicks([{ q: { w: 200, h: 1 } }, { q: { w: 20, h: 1 } }, { q: { w: 100.2, h: 5 } }, { q: { w: 100, h: 1 } }]);
   ok(nums.map(p => p.q.w).join(',') === '20,100,100.2,200', 'numbering left to right, then by height');
 }
+/* 點 PCB 外框：板子四角有螺絲孔閃避（缺口）→ 外框的外接矩形＝PCB；選一條邊當 I/O 端 */
+for (const view of ['hsk', 'filter']) for (const rot of [0, 0.4, Math.PI / 2, Math.PI]) for (const io of [0, 1, 2, 3]) {
+  const D = drawFn(view, rot, 1, [300, -40]);
+  // 外框取樣：四條邊（角內縮 8 mm 的缺口：角本身沒有點）＋缺口圓弧上的點
+  const outline = [], segs = [];
+  const edge = (h1, w1, h2, w2) => { const a = D(h1, w1), b = D(h2, w2); outline.push(a, b); segs.push([a[0], a[1], b[0], b[1]]); };
+  edge(0, 8, 0, W - 8); edge(8, W, L - 8, W); edge(L, W - 8, L, 8); edge(L - 8, 0, 8, 0);
+  [[0, 0], [0, W], [L, W], [L, 0]].forEach(([h, w]) => { for (let k = 0; k <= 8; k++) { const a = k / 8 * Math.PI / 2; outline.push(D(h + (h ? -1 : 1) * 8 * Math.sin(a), w + (w ? -1 : 1) * 8 * Math.cos(a))); } });
+  const box = C.orientedBox(outline, C.edgeAngle(segs));
+  ok((near(box.w, L) && near(box.h, W)) || (near(box.w, W) && near(box.h, L)), `outline box ${view} rot=${rot}: ${box.w.toFixed(2)} x ${box.h.toFixed(2)}`);
+  // 使用者點「I/O 端那條邊」：拿真的 I/O 板邊上的一點
+  const ioMid = D(0.5, W / 2), i = C.nearestEdge(box.corners, ioMid);
+  const r = C.solve({ mode: 'A', side: view, L, W, unit: 1, pts: C.rectPts(box.corners, i) });
+  ok(r.ok, `outline solve ${view} rot=${rot}: ${r.err}`);
+  if (r.ok) parts.forEach(([h, w]) => { const q = C.toPcb(r, D(h, w)); ok(near(q.h, h) && near(q.w, w), `outline map ${view} rot=${rot}: (${h},${w}) → (${q.h.toFixed(3)},${q.w.toFixed(3)})`); });
+  void io;
+}
 console.log(`calib: ${pass} passed, ${fail} failed (${cases} orientation cases)`);
 process.exit(fail ? 1 : 0);

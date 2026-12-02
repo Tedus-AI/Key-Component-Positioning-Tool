@@ -64,7 +64,7 @@ const server = http.createServer((req, res) => {
     const info = await page.textContent('#dxf-info');
     ok(/未標單位/.test(info) && /1:1/.test(info), tag + ' unit note + dimension check: ' + info.slice(0, 120));
     const offLayers = await page.evaluate(() => Object.entries(window.KCP.S.slots.TOP.vis).filter(([, v]) => !v).map(([k]) => k).sort().join(','));
-    ok(offLayers === 'PG_SOLDERMASK_BOTTOM,PIN_BOTTOM', tag + ' default-off layers: ' + offLayers);
+    ok(offLayers === '02___PRT_ALL_AXES,Defpoints,PG_SOLDERMASK_BOTTOM,PIN_BOTTOM', tag + ' default-off layers (axes, defpoints, soldermask, pads): ' + offLayers);
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, tag + '-2-drawing.png') });
 
     // 框選放大到右邊有元件的 PA 區

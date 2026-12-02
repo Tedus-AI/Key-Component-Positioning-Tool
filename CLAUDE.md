@@ -15,6 +15,20 @@
 - 「這張圖從哪一面看」、PCB 長寬**不給預設值**（使用者原則：沒填就擋，不偷用預設）。
 - 一列多顆：`Height(mm)`＝最高那顆（溫度偏保守）；高度差 > 2 mm 另列每顆位置（給 5G RRU 3D）。編號一律由左到右。
 
+## 對位方式（使用者回報：板子四個角有螺絲孔閃避，角上沒有線可以點 → 2026-12-02 改）
+- **點 PCB 外框（預設、推薦）**：點一下板框線 → 同一圖層、端點相接（差 0.01 mm 內）的整組線＝外框（缺口、圓角都在裡面；
+  碰到外框中段的隔牆是 T 字接、不會被併進來）→ 依最長直線段的方向取外接矩形 → 再點 I/O 端那條邊 → 用三個角走 `Calib.solve`。
+  （`DXF.components`、`Calib.orientedBox`／`edgeAngle`／`nearestEdge`／`rectPts`）
+- **點三個角**：角被缺口吃掉時，在角原本的位置點 → 吸附到**虛擬角**（兩條長直線延伸的交點；`DXF.virtualCorner`，夾角 > 58°、
+  兩條線的端點都在交點 40 mm 內）。虛擬角優先於端點吸附。
+- **只看得到一條板邊**：圖上只畫了部分板子（範例 DXF 的 PA 區）。
+- 對位完成後點畫面**不會重來**（避免誤點），要按「重新點」；對位失敗時點了就重來。
+
+## 圖層（使用者不是 Layout → 一律白話）
+- `DXF.layerKind(name)`（規則表 `LAYER_RULES`）把圖層名稱翻成白話＋分組（板框／元件外框／機構／其他／輔助／細節）＋預設開關；
+  TOP／BOTTOM 要整個字才算（`PHOTOPLOT` 裡的 TOP 不算）。看到新的命名方式就加一條規則，並補 `tests/ui-outline.test.js` [A]。
+- 預設關：焊盤／銅箔、防焊、錫膏、鑽孔（線很多）、軸線、Defpoints、底片外框。游標移到圖層上 → 畫面只亮那一層（`S.solo`）。
+
 ## 檔案
 | 檔案 | 內容 |
 |---|---|
@@ -22,7 +36,9 @@
 | `dxf.js` | 自己寫的 ASCII DXF 讀取器（不用第三方套件）：解析、圖塊展開、把散的 LINE／ARC 接成封閉外框、同外形比對、標註驗證 |
 | `calib.js` | 對位數學（純函式） |
 | `tests/calib.unit.test.js` | 對位數學：4 種旋轉＋斜角 × 鏡像 × 點擊順序 × 兩種對位方式（`node tests/calib.unit.test.js`；CI 每次部署前跑） |
-| `tests/ui.test.js` | headless 走完整流程（需要 repo 根目錄的範例 DXF；`SHOTS=<資料夾>` 存截圖） |
+| `tests/ui.test.js` | headless 走完整流程（需要 repo 根目錄的範例 DXF，沒有就跳過；`SHOTS=<資料夾>` 存截圖） |
+| `tests/ui-outline.test.js` | 圖層白話與分組、點 PCB 外框對位、虛擬角（用合成 DXF，不需要公司圖面） |
+| `tests/fixtures/make-notched-board.js` | 產生 `notched-board.dxf`：四角有螺絲孔閃避的 250 × 350 板子（合成資料，可以公開） |
 
 ## 部署與版本 ⚠️
 - `.github/workflows/deploy-pages.yml`：push 到預設分支（或 main）就跑單元測試 → 戳版本號 → 部署到 GitHub Pages。

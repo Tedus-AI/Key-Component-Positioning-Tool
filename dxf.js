@@ -398,7 +398,117 @@
     return out;
   }
 
-  const api = { parse, flatten, buildLoops, pointInLoop, sameShape, extents, vertices, decodeBuffer, dimCheck, arcPts, UNIT_MM, UNIT_NAME };
+  /* ── 對位用的幾何工具 ── */
+
+  /* 圖元的取樣點（算範圍、外框用） */
+  function primPts(p) {
+    if (p.k === 'L') return [[p.x1, p.y1], [p.x2, p.y2]];
+    if (p.k === 'A') return arcPts(p.cx, p.cy, p.r, p.a0, p.a1, Math.PI / 32);
+    if (p.k === 'C') return arcPts(p.cx, p.cy, p.r, 0, TAU - 1e-9, Math.PI / 16);
+    if (p.k === 'P') return p.pts;
+    if (p.k === 'X' || p.k === 'T') return [[p.x, p.y]];
+    return [];
+  }
+  /* 同一圖層、端點相接（< tol）的圖元歸成一組：板框是一組（缺口、圓角都接在一起），
+     碰到板框中段的隔牆（T 字接）不算相接 → 不會被併進板框。回傳每個圖元的組號（文字、點＝-1）。 */
+  function components(prims, tol = 1e-3) {
+    const par = prims.map((_, i) => i);
+    const find = i => { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+    const join = (a, b) => { a = find(a); b = find(b); if (a !== b) par[a] = b; };
+    const grid = new Map();
+    const touch = (i, layer, x, y) => {
+      const gx = Math.floor(x / tol), gy = Math.floor(y / tol);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        for (const [j, q] of grid.get((gx + dx) + ',' + (gy + dy)) || []) if (prims[j].layer === layer && Math.abs(q[0] - x) <= tol && Math.abs(q[1] - y) <= tol) join(i, j);
+      }
+      const k = gx + ',' + gy; if (!grid.has(k)) grid.set(k, []); grid.get(k).push([i, [x, y]]);
+    };
+    prims.forEach((p, i) => {
+      if (p.k === 'L') { touch(i, p.layer, p.x1, p.y1); touch(i, p.layer, p.x2, p.y2); }
+      else if (p.k === 'A') { touch(i, p.layer, p.cx + p.r * Math.cos(p.a0), p.cy + p.r * Math.sin(p.a0)); touch(i, p.layer, p.cx + p.r * Math.cos(p.a1), p.cy + p.r * Math.sin(p.a1)); }
+      else if (p.k === 'P' && !p.closed && p.pts.length) { const a = p.pts[0], b = p.pts[p.pts.length - 1]; touch(i, p.layer, a[0], a[1]); touch(i, p.layer, b[0], b[1]); }
+    });
+    return prims.map((p, i) => (p.k === 'X' || p.k === 'T' ? -1 : find(i)));
+  }
+  /* 點到圖元的距離（點選板框線用） */
+  function distToPrim(p, x, y) {
+    const seg = (x1, y1, x2, y2) => { const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy; let t = l2 ? ((x - x1) * dx + (y - y1) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t)); return Math.hypot(x - x1 - t * dx, y - y1 - t * dy); };
+    if (p.k === 'L') return seg(p.x1, p.y1, p.x2, p.y2);
+    if (p.k === 'C') return Math.abs(Math.hypot(x - p.cx, y - p.cy) - p.r);
+    if (p.k === 'A') {
+      let a = Math.atan2(y - p.cy, x - p.cx), s = p.a1 - p.a0; while (s <= 0) s += TAU;
+      let d = a - p.a0; while (d < 0) d += TAU; while (d >= TAU) d -= TAU;
+      if (d <= s) return Math.abs(Math.hypot(x - p.cx, y - p.cy) - p.r);
+      const e0 = [p.cx + p.r * Math.cos(p.a0), p.cy + p.r * Math.sin(p.a0)], e1 = [p.cx + p.r * Math.cos(p.a1), p.cy + p.r * Math.sin(p.a1)];
+      return Math.min(Math.hypot(x - e0[0], y - e0[1]), Math.hypot(x - e1[0], y - e1[1]));
+    }
+    if (p.k === 'P') { let m = Infinity; const q = p.pts, n = q.length; for (let i = 0; i < n - 1 + (p.closed ? 1 : 0); i++) { const a = q[i], b = q[(i + 1) % n]; m = Math.min(m, seg(a[0], a[1], b[0], b[1])); } return m; }
+    return Infinity;
+  }
+  /* 長的直線段（虛擬角用）：LINE 與折線的直線段 */
+  function straightSegs(prims, minLen) {
+    const out = [];
+    prims.forEach(p => {
+      if (p.k === 'L') { if (Math.hypot(p.x2 - p.x1, p.y2 - p.y1) >= minLen) out.push({ x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, layer: p.layer }); }
+      else if (p.k === 'P') { const q = p.pts, n = q.length; for (let i = 0; i < n - 1 + (p.closed ? 1 : 0); i++) { const a = q[i], b = q[(i + 1) % n]; if (Math.hypot(b[0] - a[0], b[1] - a[1]) >= minLen) out.push({ x1: a[0], y1: a[1], x2: b[0], y2: b[1], layer: p.layer }); } }
+    });
+    return out;
+  }
+  /* 虛擬角：角被螺絲孔閃避（缺口、圓角、倒角）時，兩條板邊延伸的交點。
+     segs＝游標附近的長直線段；R＝交點要離游標多近；D＝兩條線的端點要離交點多近（板邊在角附近結束）。 */
+  function virtualCorner(segs, x, y, R, D) {
+    let best = null;
+    const cand = segs.filter(s => {
+      const dx = s.x2 - s.x1, dy = s.y2 - s.y1, l = Math.hypot(dx, dy);
+      return l > 0 && Math.abs((x - s.x1) * dy - (y - s.y1) * dx) / l <= R &&
+        Math.min(Math.hypot(x - s.x1, y - s.y1), Math.hypot(x - s.x2, y - s.y2)) <= D + R;
+    });
+    for (let i = 0; i < cand.length; i++) for (let j = i + 1; j < cand.length; j++) {
+      const a = cand[i], b = cand[j];
+      const ux = a.x2 - a.x1, uy = a.y2 - a.y1, vx = b.x2 - b.x1, vy = b.y2 - b.y1;
+      const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy), cr = (ux * vy - uy * vx) / (lu * lv);
+      if (Math.abs(cr) < 0.85) continue;                          // 夾角 < 約 58° 不算角
+      const t = ((b.x1 - a.x1) * vy - (b.y1 - a.y1) * vx) / (ux * vy - uy * vx);
+      const X = a.x1 + t * ux, Y = a.y1 + t * uy;
+      const dP = Math.hypot(X - x, Y - y); if (dP > R) continue;
+      const near = s => Math.min(Math.hypot(X - s.x1, Y - s.y1), Math.hypot(X - s.x2, Y - s.y2));
+      if (near(a) > D || near(b) > D) continue;
+      if (!best || dP < best.d - 1e-9) best = { p: [X, Y], d: dP, a, b };
+    }
+    return best;
+  }
+
+  /* ── 圖層的白話說明（給不是 Layout 的人看）：依常見命名（Cadence Allegro、Altium、Creo、AutoCAD）分類 ──
+     grp：board 板框｜part 元件外框｜mech 機構｜detail 細節｜aux 輔助｜other 其他；on＝預設要不要顯示 */
+  const LAYER_RULES = [
+    [/^DEFPOINTS$/i, 'aux', 'AutoCAD 標註的定義點', '畫尺寸標註時自動產生的輔助點，不會印出來', false],
+    [/AXES|AXIS|CENTER_?LINE|CENTRE/i, 'aux', '軸線／中心線', '機構軟體（Creo）的軸線與中心記號', false],
+    [/DIM/i, 'aux', '尺寸標註', '機構標的尺寸', true],
+    [/PHOTOPLOT|ARTWORK|FILM/i, 'aux', '底片外框', '製造用的底片範圍，不是板框', false],
+    [/BG_OUTLINE|BOARD.?OUTLINE|DESIGN.?OUTLINE|BOARD.?GEOM|OUTLINE|PROFILE|EDGE.?CUT|KEEP.?OUT.?BOARD|^BOARD$/i, 'board', '板框', 'PCB 的外形（含螺絲孔閃避的缺口）', true],
+    [/SILK|OVERLAY|LEGEND/i, 'part', '絲印', '印在板子上的元件外框線（最適合找元件本體）', true],
+    [/ASSEMBLY|ASSY|PLACE.?BOUND|COURTYARD|BODY|COMPONENT/i, 'part', '元件本體外框', '元件的組裝外形或擺放範圍', true],
+    [/(^|[^A-Z])PA([^A-Z]|$)|POWER.?AMP/i, 'part', 'PA 外框', '機構另外畫的 PA（功放）外框', true],
+    [/RADIALL|CONN|SMP|BLIND/i, 'part', '接頭', 'RF 盲插接頭等', true],
+    [/SCRW|SCREW|BOSS/i, 'mech', '螺絲', '螺絲孔與螺絲柱', true],
+    [/GASKET|SEAL|FIP/i, 'mech', '防水膠條', '膠條的中心線', true],
+    [/BARE.?COPPER|EXPOSED|GND.?RING|SHIELD/i, 'mech', '露銅接地／屏蔽罩', '屏蔽罩壓在 PCB 上的露銅接地帶', true],
+    [/RESTRICT|KEEP.?OUT|KEEPOUT|NO.?PLACE/i, 'mech', '禁止擺件區', '機構限制不能放元件的範圍', true],
+    [/SOLDER.?MASK|SOLDERMASK|^SM_|MASK/i, 'detail', '防焊開窗', '綠漆打開的地方（跟焊盤幾乎重疊，線很多）', false],
+    [/PASTE|STENCIL/i, 'detail', '錫膏', '鋼板開孔（跟焊盤幾乎重疊）', false],
+    [/DRILL|HOLE|VIA/i, 'detail', '鑽孔／導通孔', '孔位，數量通常很多', false],
+    [/^PIN_|PAD|ETCH|CONDUCTOR|SIGNAL|COPPER|TOP.?LAYER|BOTTOM.?LAYER|^L\d+$/i, 'detail', '焊盤／銅箔', '元件的腳（焊盤）與走線，線非常多', false],
+    [/^0$/, 'other', '預設圖層（0）', '內容看繪圖者放什麼（範例圖：板框與屏蔽罩隔牆）', true],
+  ];
+  const LAYER_GROUPS = { board: '板框', part: '元件外框', mech: '機構', detail: '細節（線很多，預設關）', aux: '輔助（預設關）', other: '其他' };
+  function layerKind(name) {
+    const face = /(^|[^A-Z])TOP([^A-Z]|$)|_T$|^T_/i.test(name) ? 'TOP 面' : /(^|[^A-Z])BOT(TOM)?([^A-Z]|$)|_B$|^B_/i.test(name) ? 'BOTTOM 面' : '';   // 整個字才算（PHOTOPLOT 裡的 TOP 不算）
+    for (const [re, grp, label, desc, on] of LAYER_RULES) if (re.test(name)) return { grp, label: label + (face ? '（' + face + '）' : ''), desc, on };
+    return { grp: 'other', label: '其他', desc: '看不出用途的圖層', on: true };
+  }
+
+  const api = { parse, flatten, buildLoops, pointInLoop, sameShape, extents, vertices, decodeBuffer, dimCheck, arcPts, UNIT_MM, UNIT_NAME,
+    primPts, components, distToPrim, straightSegs, virtualCorner, layerKind, LAYER_GROUPS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.DXF = api;
 })(typeof window !== 'undefined' ? window : globalThis);
