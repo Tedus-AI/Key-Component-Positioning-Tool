@@ -51,7 +51,8 @@
   （目前：`claude/awesome-mccarthy-toahlz`、`main`）。換別的分支部署要先加進去，否則工作會被擋下：
   「Branch … is not allowed to deploy to github-pages due to environment protection rules」（2026-12-01 踩過）。
   在 Claude 的雲端 session 裡無法重跑或手動觸發工作流程（403），只能靠 push 觸發。
-- **只部署白名單裡的程式檔（`_site`）**。repo 是公開的；範例圖面（`*.dxf`／`*.dwg`）、資料庫備份**絕不可以**放進網站。
+- **只部署白名單裡的程式檔（`_site`）**。repo 是公開的；範例圖面（`*.dxf`／`*.dwg`）、資料庫備份**絕不可以**放進網站，
+  也**不可以 commit**（`.gitignore` 已擋，`tests/fixtures/` 的合成圖面除外；2026-12-02 公司的範例圖已從 repo 移除）。
   新增程式檔時記得加進 workflow 的 `cp` 那一行，並在 `index.html` 掛 `?v=__APP_VERSION__`。
 - 版本號由 CI 戳（`__APP_VERSION__` 佔位符，不要手改）；守衛寫成 `'__APP_' + 'VERSION__'`（拆字串，CI 的 sed 才不會換掉）。
 

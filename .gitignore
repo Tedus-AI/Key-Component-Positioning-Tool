@@ -1,0 +1,5 @@
+# 公司資料不可進 repo（repo 公開）：機構圖、資料庫備份
+*.dwg
+*.dxf
+!tests/fixtures/*.dxf
+thermal_db*.json
